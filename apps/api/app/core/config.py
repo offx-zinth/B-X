@@ -3,10 +3,15 @@
 The AI layer is provider-agnostic: no application code imports a vendor SDK
 directly. Select a provider and model purely through the environment.
 """
+from urllib.parse import urlsplit
+
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
+    # --- runtime ---
+    ENV: str = "development"
+
     # --- storage / graph ---
     DATABASE_URL: str = "postgresql://xray:xray@localhost:5432/xray"
     DATABASE_POOL_SIZE: int = 20
@@ -62,6 +67,36 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
 
     model_config = {"extra": "ignore"}
+
+    def validate_runtime(self) -> None:
+        """Reject insecure or non-durable configuration in production."""
+        if self.ENV.strip().lower() not in {"production", "prod"}:
+            return
+
+        if self.JWT_ALG.upper() in {"HS256", "HS384", "HS512"}:
+            if len(self.JWT_SECRET.encode()) < 32 or self.JWT_SECRET in {
+                "dev-secret-change-me",
+                "dev-secret-local-check",
+            }:
+                raise RuntimeError("Production requires a unique JWT_SECRET of at least 32 bytes.")
+        elif self.JWT_ALG.upper() not in {"RS256", "ES256", "EDDSA"}:
+            raise RuntimeError("Production JWT_ALG must use a supported asymmetric or HMAC algorithm.")
+        elif not self.JWT_PRIVATE_KEY or not self.JWT_PUBLIC_KEY:
+            raise RuntimeError("Production asymmetric JWT signing requires private and public keys.")
+
+        if not self.COOKIE_SECURE:
+            raise RuntimeError("Production requires COOKIE_SECURE=true.")
+        origins = [urlsplit(origin.strip()) for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
+        if not origins or any(
+            origin.scheme != "https"
+            or not origin.hostname
+            or origin.hostname in {"localhost", "127.0.0.1", "::1"}
+            for origin in origins
+        ):
+            raise RuntimeError("Production ALLOWED_ORIGINS must contain only HTTPS origins.")
+        database = urlsplit(self.DATABASE_URL)
+        if not database.hostname or database.username in {"xray", "postgres", "root"}:
+            raise RuntimeError("Production requires DATABASE_URL using a configured non-superuser role.")
 
 
 settings = Settings()

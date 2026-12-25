@@ -55,6 +55,22 @@ def test_api_v1_mirror_and_system():
     assert csv.status_code == 200 and "section,key,value" in csv.text
 
 
+def test_production_readiness_requires_postgres(monkeypatch):
+    from app import main
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "JWT_SECRET", "s" * 32)
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    monkeypatch.setattr(settings, "ALLOWED_ORIGINS", "https://app.example.com")
+    monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://xray_app:secret@db/xray")
+    monkeypatch.setattr(main, "backend", lambda: "memory")
+    with TestClient(app) as client:
+        response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json() == {"ready": False, "store": "memory", "degraded": True}
+
+
 def test_ai_tools_and_graph_ops():
     c, H, _ = _mk(email="v4@t.co")
     c.post("/ingest/seed", headers=H)
