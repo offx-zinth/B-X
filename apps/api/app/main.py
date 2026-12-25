@@ -1,10 +1,12 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 try:
     from slowapi import Limiter
     from slowapi.util import get_remote_address
     from slowapi.errors import RateLimitExceeded
-    from fastapi.responses import JSONResponse
     _LIMITER = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
     _HAS_LIMITER = True
 except ImportError:  # local test env without slowapi: degrade to no rate limiting
@@ -30,11 +32,18 @@ except Exception:
 
 limiter = _LIMITER
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings.validate_runtime()
+    yield
+
+
 app = FastAPI(title="Business X-Ray API", version="1.0.0",
               description="Executable operational graph: graph is source of truth, AI orchestrates deterministic engines.",
-              docs_url="/docs", openapi_url="/openapi.json")
+              docs_url="/docs", openapi_url="/openapi.json", lifespan=lifespan)
+
 if _HAS_LIMITER:
-    from fastapi.responses import JSONResponse
     from slowapi.errors import RateLimitExceeded
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, lambda req, exc: JSONResponse({"detail": "rate limit exceeded"}, status_code=429))
@@ -59,7 +68,12 @@ def health():
 @app.get("/ready")
 def ready():
     be = backend()
-    return {"ready": True, "store": be, "degraded": be != "postgres"}
+    production = settings.ENV.strip().lower() in {"production", "prod"}
+    is_ready = not production or be == "postgres"
+    return JSONResponse(
+        {"ready": is_ready, "store": be, "degraded": be != "postgres"},
+        status_code=200 if is_ready else 503,
+    )
 
 
 _ROUTERS = [auth.router, ingest.router, graph.router, formulas.router,

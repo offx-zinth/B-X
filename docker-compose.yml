@@ -76,7 +76,8 @@ services:
   api:
     build: ./apps/api
     environment:
-      DATABASE_URL: postgresql://xray:xray@postgres:5432/xray
+      ENV: ${ENV:-development}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql://xray_app:xrayapp@postgres:5432/xray}
       DATABASE_POOL_SIZE: 20
       DATABASE_MAX_OVERFLOW: 10
       REDIS_URL: redis://redis:6379/0
@@ -118,7 +119,7 @@ services:
               "-Q", "ingest.parse,ingest.compile,sim.compute",
               "-c", "4", "--loglevel=INFO"]
     environment:
-      DATABASE_URL: postgresql://xray:xray@postgres:5432/xray
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql://xray_app:xrayapp@postgres:5432/xray}
       REDIS_URL: redis://redis:6379/0
       XRAY_READ_MODE: ${XRAY_READ_MODE:-compat}
       CLAMAV_HOST: ${CLAMAV_HOST:-}
