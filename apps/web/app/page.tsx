@@ -1,204 +1,762 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { UploadSimple, PlugsConnected, Code, ArrowRight } from "@phosphor-icons/react";
-import { API, apiForm } from "../lib/api";
+import {
+  ArrowClockwise,
+  CheckCircle,
+  Database,
+  GitBranch,
+  Plug,
+  PlugsConnected,
+  Plus,
+  Trash,
+  UploadSimple,
+  WarningCircle,
+  X,
+} from "@phosphor-icons/react";
+import { API, apiFetch, apiForm, emitShellRefresh, formatDate } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { Card, SectionTitle, Btn, Badge, MetricStrip, EmptyState, Skeleton, ErrorNote } from "../components/ui";
+import { can } from "../lib/permissions";
+import { Badge, Btn, Card, ConfirmModal, EmptyState, ErrorNote, SectionTitle, Skeleton } from "../components/ui";
+import AiOnboardingPanel from "../components/AiOnboardingPanel";
 
-type Source = { id: string; filename: string; row_count: number; status: string };
+type ConnectorField = { key: string; label: string; type: string; required?: boolean; placeholder?: string };
+type CatalogConnector = {
+  key: string;
+  name: string;
+  category: string;
+  auth_type: string;
+  description: string;
+  entities_mapped: string[];
+  capabilities: string[];
+  config_fields: ConnectorField[];
+  live_api?: boolean;
+  sync_strategy?: string;
+};
+type Connection = {
+  id: string;
+  provider_key: string;
+  provider_name: string;
+  category: string;
+  name: string;
+  config: Record<string, string>;
+  sync_mode: string;
+  enabled: boolean;
+  health: string;
+  entities_mapped: string[];
+  webhook_url: string;
+  last_sync_at?: string | null;
+  records_synced: number;
+  nodes_linked: number;
+  edges_linked: number;
+};
+type SyncRun = {
+  id: string;
+  connector_name: string;
+  provider_key: string;
+  status: string;
+  trigger: string;
+  rows_synced: number;
+  nodes_linked: number;
+  edges_linked: number;
+  graph_version?: number;
+  duration_ms: number;
+  started_at: string;
+  error?: string | null;
+};
+type FileSource = { id: string; filename: string; row_count: number; status: string; kind?: string; error?: string };
 type Biz = { key: string; label: string; description: string; files: string[]; nodes: number; formulas: number };
 
-const STEPS = ["Upload", "Normalize", "Compile", "Graph", "Rules", "Simulate", "Explain", "Report"];
+const HEALTH_TONE: Record<string, "good" | "warn" | "bad" | "neutral"> = {
+  healthy: "good",
+  configured: "neutral",
+  degraded: "warn",
+  error: "bad",
+};
 
-export default function Portal() {
+export default function IntegrationsHub() {
   const { session, loading: authLoading } = useAuth();
-  const [sources, setSources] = useState<Source[]>([]);
-  const [catalog, setCatalog] = useState<Biz[]>([]);
+  const [tab, setTab] = useState<"connected" | "onboard" | "catalog" | "lineage" | "runs">("connected");
+  const [catalog, setCatalog] = useState<CatalogConnector[]>([]);
+  const [categories, setCategories] = useState<string[]>([]);
+  const [connections, setConnections] = useState<Connection[]>([]);
+  const [runs, setRuns] = useState<SyncRun[]>([]);
+  const [lineage, setLineage] = useState<any>(null);
+  const [sources, setSources] = useState<FileSource[]>([]);
+  const [samples, setSamples] = useState<Biz[]>([]);
+  const [catFilter, setCatFilter] = useState("All");
+  const [search, setSearch] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState("");
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
-  const [catalogErr, setCatalogErr] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [busyBiz, setBusyBiz] = useState("");
+
+  // Connect modal state
+  const [modalSpec, setModalSpec] = useState<CatalogConnector | null>(null);
+  const [connName, setConnName] = useState("");
+  const [syncMode, setSyncMode] = useState("hourly");
+  const [cfgVals, setCfgVals] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [disconnectTarget, setDisconnectTarget] = useState<Connection | null>(null);
+  const [copiedWh, setCopiedWh] = useState("");
+
+  const canWrite = can(session?.role, "ingest.write");
 
   const load = useCallback(async () => {
-    if (!session) { setLoading(false); setSources([]); setCatalog([]); return; }
-    setErr(""); setCatalogErr("");
+    if (!session) { setLoading(false); return; }
+    setErr("");
     try {
-      const H = { Authorization: `Bearer ${session.token}` };
-      const s = await fetch(`${API}/ingest/sources`, { headers: H }).then(async r => {
-        if (r.status === 401 && typeof window !== "undefined") window.location.href = "/login";
-        if (!r.ok) throw new Error(`Sources failed (${r.status}). Is the API running at ${API}?`);
-        return r.json();
-      });
-      setSources(s);
+      const [cRes, lRes, rRes, linRes, sRes, bRes] = await Promise.all([
+        apiFetch("/integrations/catalog"),
+        apiFetch("/integrations/"),
+        apiFetch("/integrations/runs?limit=50"),
+        apiFetch("/integrations/lineage"),
+        apiFetch("/ingest/sources"),
+        apiFetch("/ingest/sample-catalog"),
+      ]);
+      if (cRes.ok) {
+        const cj = await cRes.json();
+        setCatalog(cj.connectors || []);
+        setCategories(["All", ...(cj.categories || [])]);
+      }
+      if (lRes.ok) setConnections(await lRes.json());
+      if (rRes.ok) setRuns(await rRes.json());
+      if (linRes.ok) setLineage(await linRes.json());
+      if (sRes.ok) setSources(await sRes.json());
+      if (bRes.ok) {
+        const bj = await bRes.json();
+        setSamples(bj.businesses || []);
+      }
     } catch (e: any) {
-      setErr(e.message === "Failed to fetch" ? `Cannot reach the API at ${API}. Check the API is running and reachable from this browser.` : e.message);
-    } finally { setLoading(false); }
-    try {
-      const H = { Authorization: `Bearer ${session.token}` };
-      const cat = await fetch(`${API}/ingest/sample-catalog`, { headers: H }).then(async r => {
-        if (!r.ok) throw new Error(`Catalog failed (${r.status})`);
-        return r.json();
-      });
-      setCatalog(cat.businesses || []);
-    } catch (e: any) {
-      setCatalogErr(e.message === "Failed to fetch" ? `Cannot reach the API at ${API}.` : e.message);
+      setErr(e?.message || "Failed to load integrations hub");
+    } finally {
+      setLoading(false);
     }
   }, [session]);
 
-  useEffect(() => { if (!authLoading) load(); }, [authLoading, load]);
+  useEffect(() => {
+    if (!authLoading) load();
+  }, [authLoading, load]);
 
-  async function loadBusiness(key: string, viaFiles: boolean) {
-    if (!session) return;
-    setBusyBiz(key); setErr(""); setMsg(`Loading ${key}…`);
-    try {
-      const H = { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" };
-      const path = viaFiles ? `/ingest/load-sample/${key}` : `/ingest/seed/${key}`;
-      const r = await fetch(`${API}${path}`, { method: "POST", headers: H }).then(async r => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json();
+  // Automatic OAuth callback handler (e.g. Zoho redirect ?code=...&accounts-server=...)
+  useEffect(() => {
+    if (authLoading || !session || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    if (!code) return;
+    const accountsServer = params.get("accounts-server") || "https://accounts.zoho.com";
+    const redirectUri = `${window.location.origin}${window.location.pathname}`;
+    window.history.replaceState({}, "", window.location.pathname);
+    setMsg("Completing Zoho OAuth authorization…");
+    setErr("");
+    apiFetch("/integrations/oauth/zoho/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, accounts_server: accountsServer, redirect_uri: redirectUri }),
+    })
+      .then(async r => {
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.detail || "OAuth exchange failed");
+        const cid = j.integration?.id;
+        setMsg("Zoho CRM authorized! Syncing live CRM records…");
+        if (cid) {
+          await apiFetch(`/integrations/${encodeURIComponent(cid)}/sync`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ live: true }),
+          });
+        }
+        emitShellRefresh();
+        await load();
+        setMsg("Zoho CRM connected and synced live!");
+      })
+      .catch((e: any) => {
+        setErr(e?.message || "Zoho OAuth failed");
+        setMsg("");
       });
-      setMsg(`${key}: ready — ${r.nodes ?? "?"} nodes, ${r.edges ?? "?"} edges. Open the workspace.`);
-      load();
-    } catch (e: any) { setErr(e.message); setMsg(""); } finally { setBusyBiz(""); }
+  }, [authLoading, session, load]);
+
+  function openConnect(spec: CatalogConnector) {
+    setModalSpec(spec);
+    setConnName(`${spec.name} — Prod`);
+    setSyncMode("hourly");
+    setCfgVals({});
+    setErr("");
   }
 
-  async function upload(e: React.ChangeEvent<HTMLInputElement>) {
-    const f = e.target.files?.[0]; if (!f) return;
-    setErr(""); setMsg(`Parsing ${f.name}…`);
+  async function saveConnection(e: React.FormEvent) {
+    e.preventDefault();
+    if (!modalSpec) return;
+    setSaving(true); setErr(""); setMsg("");
+    try {
+      const r = await apiFetch("/integrations/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider_key: modalSpec.key,
+          name: connName.trim() || modalSpec.name,
+          config: cfgVals,
+          sync_mode: syncMode,
+        }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.detail || "Failed to save integration");
+      }
+      const created = await r.json();
+      setModalSpec(null);
+      setTab("connected");
+      emitShellRefresh();
+      setMsg(`Connected ${created.name}. ${modalSpec.live_api ? "Click Sync to pull live records." : "Push JSON to its Webhook URL or import via AI Onboarding."}`);
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Connection failed");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function testConn(id: string) {
+    setBusyId(`test:${id}`); setErr(""); setMsg("");
+    try {
+      const r = await apiFetch(`/integrations/${encodeURIComponent(id)}/test`, { method: "POST" });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || "Test failed");
+      setMsg(j.ok ? `Connection healthy — ${j.detail}` : `Connection degraded — ${j.detail}`);
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Test failed");
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function syncConn(id: string, name: string) {
+    setBusyId(`sync:${id}`); setErr(""); setMsg("");
+    try {
+      const r = await apiFetch(`/integrations/${encodeURIComponent(id)}/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || "Sync failed");
+      emitShellRefresh();
+      setMsg(
+        `Synced ${name}: ${j.graph?.rows ?? 0} records → ${j.graph?.nodes ?? 0} entities, ${j.graph?.edges ?? 0} links (graph v${j.graph?.version ?? "?"}).`,
+      );
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Sync failed");
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function confirmDisconnect() {
+    if (!disconnectTarget) return;
+    const id = disconnectTarget.id;
+    setBusyId(`del:${id}`); setErr(""); setMsg("");
+    try {
+      const r = await apiFetch(`/integrations/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!r.ok) throw new Error("Disconnect failed");
+      setDisconnectTarget(null);
+      emitShellRefresh();
+      setMsg("Integration disconnected.");
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Disconnect failed");
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function uploadFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setErr(""); setMsg(`Ingesting ${f.name}…`);
     try {
       const r = await apiForm("/ingest/upload", f);
-      setMsg(r.stats); load();
-    } catch (e: any) { setErr(e.message); setMsg(""); }
+      emitShellRefresh();
+      setMsg(r.stats || `Ingested ${f.name}`);
+      await load();
+    } catch (ex: any) {
+      setErr(ex?.message || "File import failed");
+      setMsg("");
+    }
   }
 
+  async function loadSample(key: string) {
+    setBusyId(`sample:${key}`); setErr(""); setMsg("");
+    try {
+      const r = await apiFetch(`/ingest/seed/${encodeURIComponent(key)}`, { method: "POST" });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || "Sample load failed");
+      emitShellRefresh();
+      setMsg(`Loaded ${key}: ${j.nodes ?? 0} entities, ${j.edges ?? 0} links.`);
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Sample load failed");
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  const filteredCatalog = useMemo(() => {
+    const ql = search.trim().toLowerCase();
+    return catalog.filter(c => {
+      if (catFilter !== "All" && c.category !== catFilter) return false;
+      if (!ql) return true;
+      return `${c.name} ${c.category} ${c.description} ${c.entities_mapped.join(" ")}`.toLowerCase().includes(ql);
+    });
+  }, [catalog, catFilter, search]);
+
   return (
-    <main className="mx-auto max-w-[1400px] px-6 pb-20 pt-12">
-      <div className="rise max-w-2xl">
-        <h1 className="balance font-display text-[44px] font-semibold leading-[1.05] tracking-tight text-stone-900">Give us your business data. Get back an operating graph.</h1>
-        <p className="mt-4 max-w-[60ch] text-[15px] leading-relaxed text-stone-500">
-          Upload exports from the tools you already use. X-Ray normalizes them into entities, processes and dependencies — the graph stays the source of truth.
-          {session && <span className="mt-1 block text-[13px]">Workspace: <b>{session.org || "—"}</b> · {session.email} · {session.role}</span>}
-        </p>
-      </div>
-
-      {!session && !authLoading && (
-        <Card className="rise-1 mt-8 flex flex-wrap items-center gap-4 p-6">
-          <div className="min-w-[220px] flex-1">
-            <p className="font-display text-[15px] font-semibold text-stone-900">Log in or create your organization</p>
-            <p className="mt-0.5 text-[13px] text-stone-500">Each organization is an isolated tenant — JWT + Row Level Security, enforced server-side.</p>
+    <main className="mx-auto max-w-[1600px] space-y-4 px-5 py-4">
+      {/* Compact Enterprise Command Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div>
+          <div className="flex items-center gap-2">
+            <h1 className="font-display text-[18px] font-semibold tracking-tight text-[#1E293B]">
+              Integrations & Data Pipelines
+            </h1>
+            <Badge tone="good">{connections.length} connected</Badge>
+            <Badge>{catalog.length} connectors</Badge>
           </div>
-          <Link href="/login"><Btn>Log in</Btn></Link>
-          <Link href="/signup"><Btn variant="ghost"><span className="inline-flex items-center gap-1.5">Sign up <ArrowRight size={14} weight="bold" /></span></Btn></Link>
-        </Card>
-      )}
-
-      <div className="mt-6 grid gap-4 lg:grid-cols-5">
-        <Card className="rise-1 card-hover p-6 lg:col-span-3">
-          <div className="flex items-center gap-2.5">
-            <UploadSimple size={18} weight="regular" className="text-pine-700" />
-            <p className="font-display text-[16px] font-semibold text-stone-900">Upload files</p>
-          </div>
-          <p className="mt-1 text-[13px] text-stone-500">CSV · XLSX · PDF · JSON — parsed into typed entities, not random nodes.</p>
-          <label className="btn mt-5 grid cursor-pointer place-items-center rounded-2xl border border-dashed border-stone-300 bg-paper-50 px-4 py-12 text-center text-[13.5px] text-stone-600 hover:border-pine-600 hover:bg-pine-50/50">
-            Drop a file or click to browse
-            <input type="file" className="sr-only" onChange={upload} disabled={!session} />
+          <p className="mt-0.5 text-[12px] text-[#475569]">
+            Connect disconnected ERPs, CRMs, finance apps, databases, and webhooks into one end-to-end traceable operating graph.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className={`btn inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12.5px] font-semibold text-[#1E293B] hover:bg-slate-50 ${!canWrite ? "pointer-events-none opacity-40" : ""}`}>
+            <UploadSimple size={14} weight="bold" /> Import file
+            <input type="file" className="sr-only" onChange={uploadFile} disabled={!canWrite} />
           </label>
-          {!session && <p className="mt-2 text-xs text-stone-400">Log in first to enable uploads.</p>}
-        </Card>
-        <div className="grid gap-4 lg:col-span-2">
-          <Card className="rise-2 flex items-center gap-3.5 p-6 opacity-70">
-            <PlugsConnected size={18} weight="regular" className="shrink-0 text-stone-400" />
-            <div>
-              <div className="flex items-center gap-2"><p className="font-display text-[15px] font-semibold text-stone-900">Connect software</p><Badge>Soon</Badge></div>
-              <p className="mt-1 text-[13px] text-stone-500">ERP, CRM, accounting and HR sync land after file ingest is solid.</p>
-            </div>
-          </Card>
-          <Card className="rise-3 flex items-center gap-3.5 p-6 opacity-70">
-            <Code size={18} weight="regular" className="shrink-0 text-stone-400" />
-            <div>
-              <div className="flex items-center gap-2"><p className="font-display text-[15px] font-semibold text-stone-900">API endpoint</p><Badge>Soon</Badge></div>
-              <p className="tnum mt-1 font-mono text-[12px] text-stone-500">POST /ingest/events</p>
-            </div>
-          </Card>
+          <Btn variant="ghost" onClick={() => setTab("onboard")} disabled={!canWrite}>
+            AI Onboard any format
+          </Btn>
+          <Btn onClick={() => setTab("catalog")} disabled={!canWrite}>
+            <Plus size={14} weight="bold" /> Connect app / DB
+          </Btn>
         </div>
       </div>
 
-      {msg && <p className="mt-4 rounded-xl border border-pine-100 bg-pine-50 px-4 py-2.5 text-[13px] text-pine-700">{msg}</p>}
-      {err && <div className="mt-4"><ErrorNote msg={err} /></div>}
+      {/* Live End-to-End Telemetry Strip */}
+      <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4">
+        <Card className="px-4 py-3">
+          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Connected Systems</p>
+          <p className="tnum mt-1 font-display text-[22px] font-semibold text-[#1E293B]">{connections.length}</p>
+          <p className="tnum font-mono text-[11px] text-[#475569]">{sources.length} file imports · {runs.length} sync runs</p>
+        </Card>
+        <Card className="px-4 py-3">
+          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Unified Graph Objects</p>
+          <p className="tnum mt-1 font-display text-[22px] font-semibold text-[#1E293B]">{lineage?.total_entities ?? 0}</p>
+          <p className="tnum font-mono text-[11px] text-[#475569]">{lineage?.total_links ?? 0} tracked relationships</p>
+        </Card>
+        <Card className="px-4 py-3">
+          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Cross-System Bridges</p>
+          <p className="tnum mt-1 font-display text-[22px] font-semibold text-[#0F766E]">{lineage?.cross_system_bridges ?? 0}</p>
+          <p className="font-mono text-[11px] text-[#475569]">links spanning distinct apps</p>
+        </Card>
+        <Card className="px-4 py-3">
+          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Disconnected / Blind Spots</p>
+          <p className="tnum mt-1 font-display text-[22px] font-semibold text-amber-600">{lineage?.disconnected_count ?? 0}</p>
+          <p className="tnum font-mono text-[11px] text-[#475569]">{lineage?.untracked_count ?? 0} missing provenance</p>
+        </Card>
+      </div>
 
-      <section className="mt-12">
-        <SectionTitle title="Sample businesses" hint="One click loads an executable graph — or loads the raw CSVs through the real parse → normalize → compile pipeline." />
-        {catalogErr && <div className="mt-3"><ErrorNote msg={catalogErr} /></div>}
-        <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {catalog.map(b => (
-            <Card key={b.key} className="flex flex-col p-5">
-              <div className="flex items-center gap-2">
-                <p className="font-display text-[15px] font-semibold text-stone-900">{b.label}</p>
-                <Badge>{b.key}</Badge>
-                <span className="tnum ml-auto font-mono text-[11px] text-stone-400">{b.nodes}n · {b.formulas}f</span>
+      {msg && (
+        <div className="flex items-center gap-2 rounded-md border border-teal-200 bg-[#F0FDFA] px-3 py-2 text-[12.5px] font-medium text-[#0F766E]">
+          <CheckCircle size={15} weight="fill" /> {msg}
+        </div>
+      )}
+      {err && <ErrorNote msg={err} />}
+
+      {/* Software Tabs */}
+      <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200">
+        {[
+          { id: "connected", label: `Connected (${connections.length})` },
+          { id: "onboard", label: "AI Onboarding" },
+          { id: "catalog", label: `Catalog (${catalog.length})` },
+          { id: "lineage", label: "Lineage & Bridges" },
+          { id: "runs", label: `Sync Runs (${runs.length + sources.length})` },
+        ].map(t => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id as any)}
+            className={`whitespace-nowrap border-b-2 px-3.5 py-2 text-[12.5px] font-semibold transition-colors ${
+              tab === t.id
+                ? "border-[#0D9488] text-[#1E293B]"
+                : "border-transparent text-[#475569] hover:text-[#1E293B]"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {loading ? (
+        <div className="space-y-3"><Skeleton className="h-32" /><Skeleton className="h-48" /></div>
+      ) : tab === "onboard" ? (
+        <AiOnboardingPanel canWrite={canWrite} onApplied={load} />
+      ) : tab === "connected" ? (
+        connections.length === 0 ? (
+          <EmptyState
+            title="No external systems connected yet"
+            body="Connect your ERP, CRM, billing, database, or webhook pipelines so B-X Nexus can unify scattered business data into one end-to-end tracked operating graph."
+            action={
+              <div className="flex flex-wrap justify-center gap-2">
+                <Btn onClick={() => setTab("catalog")}><Plug size={14} weight="bold" /> Browse {catalog.length} connectors</Btn>
+                <Link href="/workspace"><Btn variant="ghost">Open Operating Graph</Btn></Link>
               </div>
-              <p className="mt-1.5 min-h-[38px] text-[13px] text-stone-500">{b.description}</p>
-              <p className="tnum mt-1 font-mono text-[11px] text-stone-400">{b.files.join(", ") || "seed-only"}</p>
-              <div className="mt-3 flex gap-2">
-                <Btn disabled={!session || !!busyBiz} onClick={() => loadBusiness(b.key, false)}>{busyBiz === b.key ? "Loading…" : "Load graph"}</Btn>
-                {b.files.length > 0 && <Btn variant="ghost" disabled={!session || !!busyBiz} onClick={() => loadBusiness(b.key, true)}>Load CSVs</Btn>}
+            }
+          />
+        ) : (
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[12px]">
+                <thead className="border-b border-slate-200 bg-[#F8F7F4] font-mono text-[10px] uppercase tracking-[0.08em] text-[#475569]">
+                  <tr>
+                    <th className="px-3 py-2">Connection</th>
+                    <th className="px-3 py-2">Health</th>
+                    <th className="px-3 py-2">Schedule</th>
+                    <th className="px-3 py-2">Graph Impact</th>
+                    <th className="hidden px-3 py-2 xl:table-cell">Entities</th>
+                    <th className="px-3 py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {connections.map(c => (
+                    <tr key={c.id} className="hover:bg-slate-50/70">
+                      <td className="px-3 py-2.5">
+                        <p className="font-semibold text-[#1E293B]">{c.name}</p>
+                        <p className="font-mono text-[10px] text-[#475569]">{c.provider_name} · {c.category}</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(`${API}${c.webhook_url}`);
+                            setCopiedWh(c.id);
+                            setTimeout(() => setCopiedWh(""), 1400);
+                          }}
+                          className="mt-0.5 font-mono text-[9.5px] text-[#0F766E] hover:underline"
+                          title={`Copy webhook endpoint: ${API}${c.webhook_url}`}
+                        >
+                          {copiedWh === c.id ? "Webhook URL copied" : "Copy webhook URL"}
+                        </button>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <Badge tone={HEALTH_TONE[c.health] || "neutral"}>{c.health}</Badge>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[10.5px] uppercase text-[#475569]">{c.sync_mode}</td>
+                      <td className="tnum px-3 py-2.5 font-mono text-[11px] text-[#1E293B]">
+                        {c.records_synced} rows · <span className="text-[#0F766E]">{c.nodes_linked}n/{c.edges_linked}e</span>
+                        {c.last_sync_at && <span className="block text-[9.5px] text-slate-400">{formatDate(c.last_sync_at)}</span>}
+                      </td>
+                      <td className="hidden px-3 py-2.5 xl:table-cell">
+                        <div className="flex flex-wrap gap-1">
+                          {(c.entities_mapped || []).slice(0, 3).map(e => <Badge key={e}>{e}</Badge>)}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <Btn variant="ghost" disabled={!canWrite || !!busyId} onClick={() => testConn(c.id)}>
+                            {busyId === `test:${c.id}` ? "…" : "Test"}
+                          </Btn>
+                          <Btn disabled={!canWrite || !!busyId} onClick={() => syncConn(c.id, c.name)}>
+                            <ArrowClockwise size={12} weight="bold" /> {busyId === `sync:${c.id}` ? "…" : "Sync"}
+                          </Btn>
+                          <button
+                            type="button"
+                            disabled={!canWrite || !!busyId}
+                            onClick={() => setDisconnectTarget(c)}
+                            title="Disconnect"
+                            className="rounded border border-slate-200 p-1.5 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                          >
+                            <Trash size={13} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        )
+      ) : tab === "catalog" ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5">
+              {categories.map(cat => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCatFilter(cat)}
+                  className={`rounded-md px-2.5 py-1 text-[12px] font-semibold transition-colors ${
+                    catFilter === cat ? "bg-[#1E293B] text-white" : "border border-slate-200 bg-white text-[#475569] hover:bg-slate-50"
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Filter SAP, Salesforce, Postgres, Stripe…"
+              className="w-64 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12.5px] text-[#1E293B]"
+            />
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {filteredCatalog.map(spec => {
+              const existing = connections.filter(c => c.provider_key === spec.key).length;
+              return (
+                <Card key={spec.key} className="flex flex-col justify-between p-4">
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#0F766E]">{spec.category}</p>
+                        <h3 className="mt-0.5 font-display text-[15px] font-semibold text-[#1E293B]">{spec.name}</h3>
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        {existing > 0 ? <Badge tone="good">{existing} active</Badge> : null}
+                        <Badge tone={spec.live_api ? "good" : "neutral"}>
+                          {spec.live_api ? "Live Pull API" : "Webhook / Onboard"}
+                        </Badge>
+                      </div>
+                    </div>
+                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#475569]">{spec.description}</p>
+                    <div className="mt-3 flex flex-wrap gap-1">
+                      {spec.entities_mapped.map(e => (
+                        <span key={e} className="rounded bg-[#F8F7F4] px-1.5 py-0.5 font-mono text-[10px] text-[#475569] ring-1 ring-slate-200">
+                          {e}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
+                    <span className="font-mono text-[10px] text-slate-400">{spec.capabilities.join(" · ")}</span>
+                    <Btn disabled={!canWrite} onClick={() => openConnect(spec)}>
+                      <PlugsConnected size={13} weight="bold" /> Connect
+                    </Btn>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        </div>
+      ) : tab === "lineage" ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card className="p-4">
+            <SectionTitle kicker="Cross-System Bridges" title="Connected data flows across apps" hint="Relationships linking entities ingested from different systems or sources." />
+            <div className="mt-3 space-y-2">
+              {(lineage?.bridges || []).length === 0 ? (
+                <p className="py-4 text-[12.5px] text-[#475569]">
+                  Connect and sync two or more systems (e.g. Salesforce + SAP + Stripe) to trace cross-system bridges here.
+                </p>
+              ) : (
+                (lineage.bridges as any[]).map((b, i) => (
+                  <div key={b.edge_id || i} className="flex flex-wrap items-center gap-2 rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-[12px]">
+                    <Badge tone="good">{b.from_system}</Badge>
+                    <span className="font-semibold text-[#1E293B]">{b.from_node}</span>
+                    <span className="font-mono text-[11px] text-[#0F766E]">—{b.relation}→</span>
+                    <span className="font-semibold text-[#1E293B]">{b.to_node}</span>
+                    <Badge>{b.to_system}</Badge>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+
+          <Card className="p-4">
+            <div className="flex items-start justify-between gap-2">
+              <SectionTitle kicker="Blind Spot Detector" title="Disconnected & untracked entities" hint="Objects with zero links or missing system provenance." />
+              <Link href="/workspace" className="font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Inspect in Graph →</Link>
+            </div>
+            <div className="mt-3 space-y-2">
+              {(lineage?.disconnected_entities || []).length === 0 ? (
+                <p className="flex items-center gap-1.5 py-4 text-[12.5px] text-[#0F766E]">
+                  <CheckCircle size={15} weight="fill" /> Every entity in the graph is connected end-to-end.
+                </p>
+              ) : (
+                (lineage.disconnected_entities as any[]).map((d: any) => (
+                  <div key={d.id} className="flex items-center justify-between rounded-md border border-amber-200 bg-amber-50/50 px-3 py-2 text-[12px]">
+                    <span className="flex items-center gap-2 font-medium text-[#1E293B]">
+                      <WarningCircle size={14} className="text-amber-600" /> {d.name}
+                    </span>
+                    <Badge tone="warn">{d.type}</Badge>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
+            <Card className="overflow-hidden">
+              <div className="border-b border-slate-200 px-4 py-3">
+                <SectionTitle kicker="Execution Log" title="Integration sync runs" />
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[12px]">
+                  <thead className="border-b border-slate-200 bg-[#F8F7F4] font-mono text-[10px] uppercase text-[#475569]">
+                    <tr>
+                      <th className="px-4 py-2">Connector</th>
+                      <th className="px-4 py-2">Status</th>
+                      <th className="px-4 py-2">Trigger</th>
+                      <th className="px-4 py-2">Synced</th>
+                      <th className="px-4 py-2">Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {runs.length === 0 ? (
+                      <tr><td colSpan={5} className="px-4 py-5 text-[#475569]">No connector sync runs yet.</td></tr>
+                    ) : (
+                      runs.map(r => (
+                        <tr key={r.id}>
+                          <td className="px-4 py-2.5">
+                            <p className="font-semibold text-[#1E293B]">{r.connector_name}</p>
+                            {r.error && <p className="mt-0.5 max-w-md truncate font-mono text-[10.5px] text-red-600" title={r.error}>{r.error}</p>}
+                          </td>
+                          <td className="px-4 py-2.5"><Badge tone={r.status === "COMPLETED" ? "good" : r.status === "FAILED" ? "bad" : "warn"}>{r.status}</Badge></td>
+                          <td className="px-4 py-2.5 font-mono text-[11px] text-[#475569]">{r.trigger}</td>
+                          <td className="tnum px-4 py-2.5 font-mono text-[11px]">{r.rows_synced}r · {r.nodes_linked}n · v{r.graph_version ?? "—"}</td>
+                          <td className="tnum px-4 py-2.5 font-mono text-[11px] text-[#475569]">{r.duration_ms}ms</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </Card>
-          ))}
-          {!catalog.length && !loading && !session && <p className="text-[13px] text-stone-400">Log in to see sample businesses.</p>}
-          {!catalog.length && !loading && session && !catalogErr && <p className="text-[13px] text-stone-400">No sample businesses returned.</p>}
-        </div>
-      </section>
 
-      <div className="mt-12 grid gap-10 lg:grid-cols-[1fr_300px]">
-        <section>
-          <SectionTitle title="Data sources" hint="Each file is parsed, classified and compiled into graph types — never dumped as random nodes." />
-          <div className="mt-4">
-            {loading ? (
-              <div className="space-y-2">{[0, 1, 2].map(i => <Skeleton key={i} className="h-12" />)}</div>
-            ) : sources.length === 0 ? (
-              <EmptyState title="No data yet" body="Upload orders, inventory or suppliers — or load a sample business above." action={<Link href="/workspace" className="inline-flex items-center gap-1 text-[13px] font-semibold text-pine-700 hover:text-pine-800">Open the workspace <ArrowRight size={13} weight="bold" /></Link>} />
-            ) : (
-              <ul className="divide-y divide-stone-200 rounded-2xl border border-stone-200 bg-white">
-                {sources.map(s => (
-                  <li key={s.id} className="flex items-center gap-3 px-5 py-3.5">
-                    <Badge tone={s.status === "FAILED" ? "bad" : "good"}>{s.status}</Badge>
-                    <span className="text-[13.5px] font-medium text-stone-900">{s.filename}</span>
-                    <span className="tnum ml-auto text-xs text-stone-400">{s.row_count} rows</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
-        <section>
-          <SectionTitle title="The loop" />
-          <ol className="mt-4">
-            {STEPS.map((s, i) => (
-              <li key={s} className="flex items-center gap-3 border-l border-stone-200 py-2 pl-4">
-                <span className="tnum grid h-6 w-6 place-items-center rounded-md bg-stone-100 font-mono text-[11px] text-stone-500 ring-1 ring-inset ring-stone-200">{i + 1}</span>
-                <span className="text-[13px] text-stone-600">{s}</span>
-              </li>
-            ))}
-          </ol>
-          <div className="mt-5 flex gap-2">
-            <Link href="/workspace"><Btn>Open workspace</Btn></Link>
-            <Link href="/reports"><Btn variant="ghost">View reports</Btn></Link>
-          </div>
-        </section>
-      </div>
+            <Card className="p-4 space-y-4">
+              <SectionTitle kicker="Direct Imports" title="File & batch uploads" hint="CSV, XLSX, PDF, or JSON exports normalized into typed objects." />
+              <label className={`grid cursor-pointer place-items-center rounded-lg border border-dashed border-slate-300 bg-[#F8F7F4] px-4 py-6 text-center text-[12.5px] text-[#475569] hover:border-[#0D9488] ${!canWrite ? "pointer-events-none opacity-40" : ""}`}>
+                <UploadSimple size={18} className="mb-1 text-[#0F766E]" />
+                Drop CSV / XLSX / PDF / JSON or browse
+                <input type="file" className="sr-only" onChange={uploadFile} disabled={!canWrite} />
+              </label>
 
-      {(sources.length > 0 || msg) && (
-        <div className="mt-10">
-          <MetricStrip items={[
-            { label: "Sources", value: String(sources.length), sub: "files parsed" },
-            { label: "Rows", value: sources.reduce((a, s) => a + (s.row_count || 0), 0).toLocaleString(), sub: "records normalized" },
-            { label: "Isolation", value: "tenant_id", sub: "RLS + JWT, server-enforced" },
-          ]} />
+              {sources.length > 0 && (
+                <div className="divide-y divide-slate-100 border-t border-slate-200 pt-2">
+                  {sources.slice(0, 6).map(s => (
+                    <div key={s.id} className="flex items-center justify-between py-2 text-[12px]">
+                      <span className="truncate font-medium text-[#1E293B]">{s.filename}</span>
+                      <span className="tnum shrink-0 font-mono text-[10.5px] text-[#475569]">{s.row_count} rows</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {samples.length > 0 && (
+                <div className="border-t border-slate-200 pt-3">
+                  <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Reference datasets</p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {samples.map(b => (
+                      <button
+                        key={b.key}
+                        type="button"
+                        disabled={!canWrite || !!busyId}
+                        onClick={() => loadSample(b.key)}
+                        className="rounded border border-slate-200 bg-[#F8F7F4] px-2 py-1 text-[11px] font-semibold text-[#1E293B] hover:border-teal-300 disabled:opacity-40"
+                      >
+                        {busyId === `sample:${b.key}` ? "Loading…" : b.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </Card>
+          </div>
         </div>
       )}
+
+      {/* Connect App / Database Modal */}
+      {modalSpec && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[70] flex items-start justify-center bg-slate-900/50 pt-[10vh] backdrop-blur-[1px]" onClick={() => setModalSpec(null)}>
+          <div className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-300 bg-white shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-slate-200 bg-[#1E293B] px-5 py-3.5 text-white">
+              <div className="flex items-center gap-2.5">
+                <Database size={18} className="text-[#14B8A6]" />
+                <div>
+                  <h2 className="font-display text-[15px] font-semibold">Connect {modalSpec.name}</h2>
+                  <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-teal-300/80">{modalSpec.category}</p>
+                </div>
+              </div>
+              <button type="button" onClick={() => setModalSpec(null)} className="rounded p-1 text-slate-300 hover:bg-slate-700 hover:text-white">
+                <X size={16} />
+              </button>
+            </div>
+
+            <form onSubmit={saveConnection} className="space-y-3.5 p-5">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block text-[12px] font-semibold text-[#1E293B]">
+                  Connection name
+                  <input
+                    required
+                    value={connName}
+                    onChange={e => setConnName(e.target.value)}
+                    className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 text-[13px]"
+                  />
+                </label>
+                <label className="block text-[12px] font-semibold text-[#1E293B]">
+                  Sync schedule
+                  <select
+                    value={syncMode}
+                    onChange={e => setSyncMode(e.target.value)}
+                    className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 text-[13px]"
+                  >
+                    <option value="hourly">Hourly incremental</option>
+                    <option value="daily">Daily snapshot</option>
+                    <option value="webhook">Real-time webhook</option>
+                    <option value="manual">Manual on-demand</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="space-y-2.5 border-t border-slate-200 pt-3">
+                {modalSpec.config_fields.map(f => (
+                  <label key={f.key} className="block text-[12px] font-semibold text-[#1E293B]">
+                    {f.label} {f.required && <span className="text-red-600">*</span>}
+                    <input
+                      type={f.type === "password" ? "password" : "text"}
+                      required={f.required}
+                      placeholder={f.placeholder || ""}
+                      value={cfgVals[f.key] || ""}
+                      onChange={e => setCfgVals(prev => ({ ...prev, [f.key]: e.target.value }))}
+                      className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 font-mono text-[12px]"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              <div className="rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-[11.5px] text-[#475569]">
+                <span className="inline-flex items-center gap-1 font-semibold text-[#1E293B]"><GitBranch size={13} className="text-[#0F766E]" /> Entities unified:</span>{" "}
+                {modalSpec.entities_mapped.join(" · ")}
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
+                <Btn variant="ghost" onClick={() => setModalSpec(null)}>Cancel</Btn>
+                <Btn type="submit" disabled={saving}>{saving ? "Connecting…" : "Save connection"}</Btn>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(disconnectTarget)}
+        title={`Disconnect ${disconnectTarget?.name || "connector"}?`}
+        body="Stored credentials will be removed and scheduled syncs stopped. Existing graph entities remain intact."
+        confirmLabel="Disconnect"
+        busy={Boolean(disconnectTarget && busyId === `del:${disconnectTarget.id}`)}
+        onConfirm={confirmDisconnect}
+        onClose={() => setDisconnectTarget(null)}
+      />
     </main>
   );
 }

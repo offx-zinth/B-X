@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from ..core.tenant import get_ctx
-from ..core.store import insert, list_all, get, update
+from ..core.store import delete as sdelete, insert, list_all, get, update
 from ..core import audit as auditlog
 from ..core import roles as RBAC
 from ..core import versions as ver
+from ..core import http_cache as hc
 from ..services import compiler as comp
 from ..services import provenance as prov
 
@@ -49,10 +50,11 @@ def create_node(b: NodeIn, ctx: dict = Depends(get_ctx)):
     return rec
 
 @router.get("/nodes")
-def nodes(ctx: dict = Depends(get_ctx), limit: int = 200, offset: int = 0):
+def nodes(request: Request, ctx: dict = Depends(get_ctx), limit: int = 500, offset: int = 0):
     rows = list_all("nodes", ctx)
-    limit = max(1, min(int(limit or 200), 500)); offset = max(0, int(offset or 0))
-    return rows[offset:offset + limit]
+    limit = max(1, min(int(limit or 500), 2500)); offset = max(0, int(offset or 0))
+    payload = rows[offset:offset + limit]
+    return hc.json_response(request, ctx["tenant_id"], ver.current_version(ctx), payload)
 
 @router.get("/nodes/{node_id}")
 def get_node(node_id: str, ctx: dict = Depends(get_ctx)):
@@ -73,6 +75,35 @@ def update_node(node_id: str, b: NodePatch, ctx: dict = Depends(get_ctx)):
     auditlog.record(ctx, "graph.node.update", f"node:{node_id}", before=before, after=patch)
     ver.snapshot(ctx, source="graph.node.update")
     return after
+
+
+@router.delete("/nodes/{node_id}")
+def delete_node(node_id: str, ctx: dict = Depends(get_ctx)):
+    RBAC.require(_user(ctx), "graph.write")
+    before = get("nodes", ctx, node_id)
+    if not before:
+        raise HTTPException(404, "node not found")
+    removed_edges = 0
+    for e in list_all("edges", ctx):
+        if e.get("source_node") == node_id or e.get("target_node") == node_id:
+            if sdelete("edges", ctx, e["id"]):
+                removed_edges += 1
+    sdelete("nodes", ctx, node_id)
+    auditlog.record(ctx, "graph.node.delete", f"node:{node_id}", before={"type": before.get("type"), "name": before.get("name"), "removed_edges": removed_edges})
+    ver.snapshot(ctx, source="graph.node.delete")
+    return {"deleted": True, "id": node_id, "removed_edges": removed_edges}
+
+
+@router.delete("/edges/{edge_id}")
+def delete_edge(edge_id: str, ctx: dict = Depends(get_ctx)):
+    RBAC.require(_user(ctx), "graph.write")
+    before = get("edges", ctx, edge_id)
+    if not before:
+        raise HTTPException(404, "edge not found")
+    sdelete("edges", ctx, edge_id)
+    auditlog.record(ctx, "graph.edge.delete", f"edge:{edge_id}", before={"source": before.get("source_node"), "target": before.get("target_node"), "type": before.get("type")})
+    ver.snapshot(ctx, source="graph.edge.delete")
+    return {"deleted": True, "id": edge_id}
 
 @router.post("/edges")
 def create_edge(b: EdgeIn, ctx: dict = Depends(get_ctx)):
@@ -97,10 +128,11 @@ def create_edge(b: EdgeIn, ctx: dict = Depends(get_ctx)):
     return rec
 
 @router.get("/edges")
-def edges(ctx: dict = Depends(get_ctx), limit: int = 500, offset: int = 0):
+def edges(request: Request, ctx: dict = Depends(get_ctx), limit: int = 1000, offset: int = 0):
     rows = list_all("edges", ctx)
-    limit = max(1, min(int(limit or 500), 1000)); offset = max(0, int(offset or 0))
-    return rows[offset:offset + limit]
+    limit = max(1, min(int(limit or 1000), 5000)); offset = max(0, int(offset or 0))
+    payload = rows[offset:offset + limit]
+    return hc.json_response(request, ctx["tenant_id"], ver.current_version(ctx), payload)
 
 @router.get("/impact/{node_id}")
 def impact(node_id: str, ctx: dict = Depends(get_ctx)):
@@ -124,6 +156,48 @@ def trace(source: str, target: str, ctx: dict = Depends(get_ctx)):
 def ontology(ctx: dict = Depends(get_ctx)):
     from ..core.ontology import describe
     return describe()
+
+@router.get("/export")
+def export_graph(request: Request, version: int | None = None, ctx: dict = Depends(get_ctx)):
+    from ..core import versions as _ver
+    vrow = _ver.get_version(ctx, version) if version is not None else None
+    if version is not None and vrow is None:
+        raise HTTPException(404, "version not found")
+    if vrow is None:
+        # current version
+        cur = _ver.current_version(ctx)
+        if cur:
+            vrow = _ver.get_version(ctx, cur)
+    if vrow is not None:
+        gv = vrow.get("version", 0)
+        snap = vrow.get("snapshot") or {}
+        nodes = sorted(snap.get("nodes", []), key=lambda x: str(x.get("id", "")))
+        edges = sorted(snap.get("edges", []), key=lambda x: str(x.get("id", "")))
+        formulas = sorted(snap.get("formulas", []), key=lambda x: str(x.get("id", "")))
+        exported_at = vrow.get("created_at")
+    else:
+        gv = 0
+        nodes = sorted(list_all("nodes", ctx), key=lambda x: str(x.get("id", "")))
+        edges = sorted(list_all("edges", ctx), key=lambda x: str(x.get("id", "")))
+        formulas = sorted(list_all("formulas", ctx), key=lambda x: str(x.get("id", "")))
+        exported_at = None
+    stable = {"version": gv, "nodes": nodes, "edges": edges, "formulas": formulas}
+    ch = hc.content_hash(stable)
+    etag = hc.compute_etag(ctx["tenant_id"], gv, stable)
+    nm = hc.maybe_not_modified(request, etag)
+    if nm is not None:
+        return nm
+    body = {
+        "tenant_id": ctx["tenant_id"],
+        "graph_version": gv,
+        "exported_at": exported_at,
+        "content_hash": ch,
+        "nodes": nodes,
+        "edges": edges,
+        "formulas": formulas,
+    }
+    return hc.json_response(request, ctx["tenant_id"], gv, body, etag_payload=stable)
+
 
 @router.get("/versions")
 def versions(ctx: dict = Depends(get_ctx)): return ver.list_versions(ctx)

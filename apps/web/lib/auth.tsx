@@ -2,6 +2,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { API } from "./api";
+import { clearQueryCache } from "./query";
 
 export type Session = {
   token: string;
@@ -53,6 +54,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         localStorage.removeItem(KEY);
         localStorage.removeItem("xray_token");
         document.cookie = "xray_session=; path=/; Max-Age=0";
+        clearQueryCache();
       }
     }
   };
@@ -110,7 +112,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       headers: { Authorization: `Bearer ${j.token}` },
     }).then(x => (x.ok ? x.json() : null)).catch(() => null);
     persist({ token: j.token, tenant_id: j.tenant_id, email, role: j.role || "Viewer", org: tenant?.name });
-    router.push("/");
+    const nextParam = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("next") : null;
+    const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") ? nextParam : "/dashboard";
+    router.push(safeNext);
   }, [router]);
 
   const signup = useCallback(async (org: string, email: string, password: string) => {
@@ -122,7 +126,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!r.ok) throw new Error(r.status === 409 ? "Email already registered. Try logging in." : await r.text());
     const j = await r.json();
     persist({ token: j.token, tenant_id: j.tenant_id, email, role: "Owner", org });
-    router.push("/");
+    const nextParam = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("next") : null;
+    const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") ? nextParam : "/dashboard";
+    router.push(safeNext);
   }, [router]);
 
   const logout = useCallback(() => {

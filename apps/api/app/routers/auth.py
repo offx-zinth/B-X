@@ -163,6 +163,9 @@ def invite(b: Invite, ctx: dict = Depends(get_ctx)):
     RBAC.require(u, "admin.write")
     if b.role not in RBAC.ROLES:
         raise HTTPException(400, f"role must be one of {RBAC.ROLES}")
+    # Only Owners may create Owners — Admins cannot escalate to Owner.
+    if b.role == "Owner" and RBAC.role_of(u) != "Owner":
+        raise HTTPException(403, "only Owner can invite another Owner")
     if len(b.password) < 8:
         raise HTTPException(400, "password min 8 chars")
     if find_user_by_email(b.email) and find_user_by_email(b.email).get("tenant_id") == ctx["tenant_id"]:
@@ -175,3 +178,64 @@ def invite(b: Invite, ctx: dict = Depends(get_ctx)):
                                   "password_hash": hash_pw(b.password), "role": b.role})
     auditlog.record(ctx, "user.invite", f"user:{uid}", after={"email": b.email, "role": b.role})
     return {"id": saved["id"], "email": saved["email"], "role": saved["role"]}
+
+
+class RolePatch(BaseModel):
+    role: str
+
+
+@router.patch("/users/{uid}")
+def set_role(uid: str, b: RolePatch, ctx: dict = Depends(get_ctx)):
+    """Change a member's role. Owner-only for Owner changes; never strand the tenant without an Owner."""
+    me = _current_user(ctx)
+    RBAC.require(me, "admin.write")
+    if b.role not in RBAC.ROLES:
+        raise HTTPException(400, f"role must be one of {RBAC.ROLES}")
+    target = get_user(ctx.get("tenant_id", ""), uid)
+    if not target:
+        raise HTTPException(404, "user not found")
+    if b.role == "Owner" and RBAC.role_of(me) != "Owner":
+        raise HTTPException(403, "only Owner can grant Owner")
+    if RBAC.role_of(target) == "Owner" and RBAC.role_of(me) != "Owner":
+        raise HTTPException(403, "only Owner can change another Owner")
+    if target["id"] == me["id"] and b.role != RBAC.role_of(me):
+        # Prevent self-lockout: an Owner demoting themselves must leave another Owner.
+        others = [x for x in list_all("users", ctx) if x["id"] != me["id"] and x.get("role") == "Owner"]
+        if RBAC.role_of(me) == "Owner" and not others:
+            raise HTTPException(400, "cannot demote the last Owner — promote someone else first")
+    out = update("users", {"tenant_id": target["tenant_id"]}, uid, {"role": b.role})
+    auditlog.record(ctx, "user.role_change", f"user:{uid}",
+                     before={"role": target.get("role")}, after={"role": b.role})
+    return {"id": uid, "email": target.get("email"), "role": b.role}
+
+
+@router.delete("/users/{uid}")
+def remove_user(uid: str, ctx: dict = Depends(get_ctx)):
+    me = _current_user(ctx)
+    RBAC.require(me, "admin.write")
+    target = get_user(ctx.get("tenant_id", ""), uid)
+    if not target:
+        raise HTTPException(404, "user not found")
+    if target["id"] == me["id"]:
+        raise HTTPException(400, "cannot remove yourself")
+    if target.get("role") == "Owner":
+        owners = [x for x in list_all("users", ctx) if x.get("role") == "Owner" and x["id"] != uid]
+        if not owners:
+            raise HTTPException(400, "cannot remove the last Owner")
+        if RBAC.role_of(me) != "Owner":
+            raise HTTPException(403, "only Owner can remove another Owner")
+    from ..core.store import delete as _delete
+    _delete("users", {"tenant_id": target["tenant_id"]}, uid)
+    auditlog.record(ctx, "user.remove", f"user:{uid}", before={"email": target.get("email"), "role": target.get("role")})
+    return {"ok": True}
+
+
+@router.get("/roles")
+def role_matrix(ctx: dict = Depends(get_ctx)):
+    """Permission matrix so the UI can render real RBAC (never frontend-only enforcement)."""
+    me = _current_user(ctx)
+    role = RBAC.role_of(me)
+    actions = sorted(RBAC.POLICY.keys())
+    return {"role": role, "roles": list(RBAC.ROLES),
+            "policy": dict(RBAC.POLICY),
+            "capabilities": {a: RBAC.can(role, a) for a in actions}}

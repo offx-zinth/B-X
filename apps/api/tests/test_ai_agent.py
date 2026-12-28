@@ -78,7 +78,7 @@ def test_tool_registry_contracts():
 def test_deterministic_client_when_no_credential():
     llm_pkg.reset_client()
     st = llm_pkg.status()
-    assert st["provider"] in ("deterministic", "gemini", "openai")
+    assert st["provider"] in ("deterministic", "gemini", "openai", "groq")
     if not st["credential_present"]:
         assert st["deterministic_fallback"] is True
         assert st["live"] is False

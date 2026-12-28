@@ -1,99 +1,353 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { API, headers } from "../../lib/api";
-import { Card, SectionTitle, Badge, MetricStrip, ErrorNote, Skeleton } from "../../components/ui";
+import { apiFetch, formatDate, humanize } from "../../lib/api";
+import { useAuth } from "../../lib/auth";
+import { can, ROLE_BLURB } from "../../lib/permissions";
+import { query } from "../../lib/query";
+import { Badge, Btn, Card, ErrorNote, SectionTitle, Skeleton } from "../../components/ui";
+
+function sevTone(s: string): "bad" | "warn" | "good" | "neutral" {
+  return s === "HIGH" ? "bad" : s === "MEDIUM" ? "warn" : s === "LOW" ? "good" : "neutral";
+}
+
+function VerifyLink({ sim }: { sim?: { target?: string; value?: number | string } }) {
+  if (!sim?.target || sim.value == null) return null;
+  const num = typeof sim.value === "number" ? sim.value : Number(String(sim.value).replace(/,/g, ""));
+  if (!Number.isFinite(num)) return null;
+  const q = new URLSearchParams({ target: sim.target, value: String(num), name: `Verify ${sim.target}` }).toString();
+  return <Link href={`/simulations?${q}`} className="shrink-0 whitespace-nowrap font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Simulate →</Link>;
+}
+
+function formatEvidence(r: any): string | null {
+  const ev = r?.evidence || {};
+  if (r?.kind === "single_supplier_per_material" || r?.kind === "single_supplier") {
+    const names = ev.supplier_names?.length
+      ? ev.supplier_names.join(", ")
+      : ev.node_names?.length
+        ? ev.node_names.join(", ")
+        : (ev.supplier_ids || []).map((s: string) => s.slice(0, 8)).join(", ");
+    return names ? `Suppliers: ${names}` : null;
+  }
+  if (r?.kind === "low_inventory_cover" && ev.days_of_cover != null) {
+    return `Cover: ${ev.days_of_cover}d (buffer < 5d)`;
+  }
+  if (r?.kind === "disconnected") {
+    const names = ev.node_names?.length ? ev.node_names.join(" · ") : (ev.node_ids || []).map((s: string) => s.slice(0, 8)).join(", ");
+    return names ? `${ev.count ?? ""} unlinked: ${names}`.trim() : null;
+  }
+  if (ev.ref && ev.value != null) return `${ev.ref} = ${ev.value}`;
+  return null;
+}
+
+function RadialGauge({ value, label, sub, color }: { value: number; label: string; sub: string; color: string }) {
+  const pct = Math.max(0, Math.min(100, Math.round(value)));
+  const r = 34;
+  const c = 2 * Math.PI * r;
+  const offset = c * (1 - pct / 100);
+  return (
+    <div className="flex items-center gap-3.5">
+      <svg width="84" height="84" viewBox="0 0 84 84" className="shrink-0">
+        <circle cx="42" cy="42" r={r} fill="none" stroke="#E2E8F0" strokeWidth="7" />
+        <circle
+          cx="42" cy="42" r={r} fill="none" stroke={color} strokeWidth="7"
+          strokeLinecap="round" strokeDasharray={c} strokeDashoffset={offset}
+          transform="rotate(-90 42 42)"
+        />
+        <text x="42" y="45" textAnchor="middle" fontSize="16" fontWeight="700" fontFamily="var(--font-mono), monospace" fill="#1E293B">
+          {pct}
+        </text>
+      </svg>
+      <div className="min-w-0">
+        <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">{label}</p>
+        <p className="mt-0.5 truncate font-display text-[15px] font-semibold text-[#1E293B]">{sub}</p>
+      </div>
+    </div>
+  );
+}
 
 export default function Dashboard() {
+  const { session } = useAuth();
   const [d, setD] = useState<any>(null);
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const t = headers()["Authorization"];
-    if (!t) { setLoading(false); setErr("Log in to view your workspace."); return; }
-    fetch(`${API}/dashboard/`, { headers: headers() })
-      .then(r => { if (r.status === 401 && typeof window !== "undefined") window.location.href = "/login"; if (!r.ok) throw new Error("Dashboard load failed"); return r.json(); })
-      .then(setD).catch((e: any) => setErr(e.message)).finally(() => setLoading(false));
-  }, []);
+    if (!session) return;
+    query(
+      `dashboard:${session.email}`,
+      async () => {
+        const r = await apiFetch("/dashboard/");
+        if (!r.ok) throw new Error("Dashboard load failed");
+        return r.json();
+      },
+      20_000,
+    )
+      .then(setD)
+      .catch((e: any) => setErr(e.message))
+      .finally(() => setLoading(false));
+  }, [session]);
 
-  if (loading) return <main className="mx-auto max-w-[1400px] px-6 pb-20 pt-12"><Skeleton className="h-24" /><div className="mt-4 grid gap-4 sm:grid-cols-3"><Skeleton className="h-24" /><Skeleton className="h-24" /><Skeleton className="h-24" /></div></main>;
-  if (err) return <main className="mx-auto max-w-[1400px] px-6 pb-20 pt-12"><ErrorNote msg={err} /><p className="mt-3 text-sm text-stone-500"><Link href="/login" className="font-semibold text-pine-700">Go to login →</Link></p></main>;
+  if (loading) {
+    return (
+      <main className="mx-auto max-w-[1600px] space-y-4 px-5 py-5">
+        <Skeleton className="h-14" />
+        <div className="grid gap-3 md:grid-cols-4"><Skeleton className="h-24" /><Skeleton className="h-24" /><Skeleton className="h-24" /><Skeleton className="h-24" /></div>
+        <div className="grid gap-3 lg:grid-cols-2"><Skeleton className="h-72" /><Skeleton className="h-72" /></div>
+      </main>
+    );
+  }
+  if (err) {
+    return (
+      <main className="mx-auto max-w-[1600px] px-5 py-8">
+        <ErrorNote msg={err} />
+        <p className="mt-3 text-[13px] text-[#475569]"><Link href="/login" className="font-semibold text-[#0F766E] hover:underline">Go to login →</Link></p>
+      </main>
+    );
+  }
 
   const bs = d.business_state || {};
+  const role = d.tenant?.role || session?.role || "Viewer";
+  const isEmpty = bs.is_empty || bs.nodes === 0;
+  const cb = d.confidence_breakdown || {};
+  const recs: any[] = d.recommended_actions || [];
+  const bottlenecks: any[] = d.current_bottlenecks || [];
+  const risks: any[] = d.risk_hotspots || [];
+  const changes: any[] = d.recent_changes || [];
+  const sims: any[] = d.active_simulations || [];
+  const confPct = Math.round((d.model_confidence || 0) * 100);
+  const riskScore = Number(d.operational_risk_score ?? 0);
+  const healthScore = Math.max(0, Math.min(100, 100 - riskScore));
+  const maxBottleneck = Math.max(1, ...bottlenecks.map(b => Number(b.score || 0)));
+
+  const riskBySev = risks.reduce((acc: Record<string, number>, r: any) => {
+    const s = String(r.severity || "LOW").toUpperCase();
+    acc[s] = (acc[s] || 0) + 1;
+    return acc;
+  }, {});
+
   return (
-    <main className="mx-auto max-w-[1400px] px-6 pb-20 pt-12">
-      <div className="rise flex flex-wrap items-end justify-between gap-4">
-        <div className="max-w-2xl">
-          <h1 className="balance font-display text-[44px] font-semibold leading-[1.05] tracking-tight text-stone-900">How the business actually operates.</h1>
-          <p className="mt-4 max-w-[60ch] text-[15px] leading-relaxed text-stone-500">Live operational state compiled from your data — graph version {d.data_freshness?.graph_version ?? 0}, model confidence {Math.round((d.model_confidence || 0) * 100)}%.</p>
+    <main className="mx-auto max-w-[1600px] space-y-4 px-5 py-4">
+      {/* Compact enterprise command header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="font-display text-[18px] font-semibold tracking-tight text-[#1E293B]">
+              {d.tenant?.name || "Workspace"} — Executive Overview
+            </h1>
+            <Badge tone="good">v{d.data_freshness?.graph_version ?? 0} {d.graph_status || "live"}</Badge>
+            <Badge tone={d.operational_risk === "HIGH" ? "bad" : d.operational_risk === "MEDIUM" ? "warn" : "good"}>
+              Risk: {d.operational_risk || "—"}
+            </Badge>
+          </div>
+          <p className="mt-0.5 truncate font-mono text-[11px] text-[#475569]" title={d.methodology}>
+            Health: {humanize(d.business_health)} · {d.data_freshness?.connected_systems ?? 0} connected systems · Last observed {formatDate(d.data_freshness?.last_observed)} · Role: {role}
+          </p>
         </div>
-        <Link href="/workspace" className="btn rounded-xl bg-pine-700 px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-pine-800">Open Business Graph</Link>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Link href="/analytics"><Btn variant="ghost">Analytics</Btn></Link>
+          <Link href="/simulations"><Btn variant="ghost">Simulate</Btn></Link>
+          <Link href="/workspace"><Btn>Open Graph Workbench</Btn></Link>
+        </div>
       </div>
 
-      <div className="rise-1 mt-8">
-        <MetricStrip items={[
-          { label: "Nodes", value: String(bs.nodes ?? 0), sub: `${bs.edges ?? 0} edges` },
-          { label: "Active formulas", value: String(bs.active_formulas ?? 0), sub: `${bs.pending_formulas ?? 0} pending approval` },
-          { label: "Model confidence", value: `${Math.round((d.model_confidence || 0) * 100)}%`, sub: d.data_freshness?.last_observed ? `fresh ${String(d.data_freshness.last_observed).slice(0, 10)}` : "no observations" },
-        ]} />
-      </div>
+      {!can(role, "simulation.write") && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">
+          Signed in as <b>{role}</b> — {ROLE_BLURB[role]} Write actions enforced server-side.
+        </p>
+      )}
 
-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <Card className="rise-2 p-6">
-          <SectionTitle title="Bottlenecks & critical dependencies" hint="Highest fan-out nodes — failure here cascades furthest." />
-          <ul className="mt-4 space-y-2">
-            {(d.current_bottlenecks || []).map((b: any, i: number) => (
-              <li key={i} className="flex items-center gap-3 rounded-xl bg-paper-100 px-4 py-3">
-                <span className="tnum font-mono text-xs text-stone-400">{i + 1}</span>
-                <p className="truncate text-[13.5px] font-medium text-stone-900">{b.node?.name} <span className="text-stone-400">· {b.node?.type}</span></p>
-                <span className="tnum ml-auto font-mono text-xs text-stone-400">fan-out {b.fanout}</span>
-              </li>
-            ))}
-            {!(d.current_bottlenecks || []).length && <p className="text-[13px] text-stone-400">No bottlenecks detected.</p>}
-          </ul>
-        </Card>
-        <Card className="rise-3 p-6">
-          <SectionTitle title="Risk hotspots" hint="Deterministic scan — single-supplier, inventory cover, backlog." />
-          <ul className="mt-4 space-y-2">
-            {(d.risk_hotspots || []).map((r: any, i: number) => (
-              <li key={i} className="flex items-center gap-3 rounded-xl bg-paper-100 px-4 py-3 text-[13.5px]">
-                <Badge tone={r.severity === "HIGH" ? "bad" : r.severity === "MEDIUM" ? "warn" : "good"}>{r.severity}</Badge>
-                <span className="text-stone-800">{r.detail}</span>
-              </li>
-            ))}
-          </ul>
-          <div className="mt-5 border-t border-stone-200 pt-4">
-            <SectionTitle title="Recommended actions" />
-            <ul className="mt-3 space-y-1.5">
-              {(d.recommended_actions || []).map((a: string, i: number) => (
-                <li key={i} className="flex gap-2 text-[13.5px] text-stone-700"><span className="text-pine-700">→</span>{a}</li>
-              ))}
-            </ul>
+      {isEmpty ? (
+        <Card className="p-8 text-center">
+          <p className="font-display text-[16px] font-semibold text-[#1E293B]">No operational data yet</p>
+          <p className="mx-auto mt-1.5 max-w-[58ch] text-[13px] text-[#475569]">
+            Upload a CSV/XLSX/JSON export or load a sample business on Data Sources to populate executive KPIs, bottlenecks, and simulations.
+          </p>
+          <div className="mt-4 flex justify-center gap-2">
+            <Link href="/data-sources"><Btn>Open Data Sources</Btn></Link>
+            <Link href="/workspace"><Btn variant="ghost">Open Graph</Btn></Link>
           </div>
         </Card>
-      </div>
+      ) : (
+        <>
+          {/* Power BI KPI + Radial Gauges row */}
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <Card className="flex items-center justify-between p-4">
+              <div>
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Operating Graph</p>
+                <p className="tnum mt-1 font-display text-[26px] font-semibold leading-none text-[#1E293B]">{bs.nodes ?? 0}</p>
+                <p className="tnum mt-1.5 font-mono text-[11px] text-[#475569]">{bs.edges ?? 0} links · {bs.active_formulas ?? 0} formulas</p>
+              </div>
+              <div className="flex flex-col items-end gap-1">
+                <Badge tone="good">live</Badge>
+                <span className="tnum font-mono text-[10px] text-slate-400">{bs.pending_formulas ?? 0} pending</span>
+              </div>
+            </Card>
 
-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <Card className="p-6">
-          <SectionTitle title="Recent changes" hint="Audit trail — who changed what, with before/after." />
-          <ul className="tnum mt-3 space-y-1.5 font-mono text-xs text-stone-500">
-            {(d.recent_changes || []).slice(0, 6).map((a: any) => (
-              <li key={a.id} className="flex gap-2"><span className="text-stone-300">{String(a.timestamp).slice(0, 16).replace("T", " ")}</span><span className="text-pine-700">{a.action}</span><span className="truncate text-stone-400">{a.resource}</span></li>
-            ))}
-            {!(d.recent_changes || []).length && <li>No changes recorded yet.</li>}
-          </ul>
-        </Card>
-        <Card className="p-6">
-          <SectionTitle title="Active simulations" hint="Runs reference immutable graph versions — reproducible." />
-          <ul className="mt-3 space-y-1.5 text-[13px]">
-            {(d.active_simulations || []).slice(0, 5).map((s: any) => (
-              <li key={s.id} className="flex items-center gap-2"><Badge tone={s.status === "done" ? "good" : "bad"}>{s.status}</Badge><span className="tnum font-mono text-xs text-stone-500">{s.id.slice(0, 8)}</span></li>
-            ))}
-            {!(d.active_simulations || []).length && <li className="text-stone-400">No simulations yet. <Link href="/simulations" className="font-semibold text-pine-700">Run one →</Link></li>}
-          </ul>
-        </Card>
-      </div>
+            <Card className="flex items-center p-4">
+              <RadialGauge
+                value={healthScore}
+                label="Operational Health"
+                sub={d.business_health || "Nominal"}
+                color={healthScore >= 70 ? "#0D9488" : healthScore >= 40 ? "#D97706" : "#DC2626"}
+              />
+            </Card>
+
+            <Card className="flex items-center p-4">
+              <RadialGauge
+                value={confPct}
+                label="Model Confidence"
+                sub={`${cb.by_level?.CONFIRMED || 0} confirmed`}
+                color="#0F766E"
+              />
+            </Card>
+
+            <Card className="flex flex-col justify-between p-4">
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Risk Exposure</p>
+                <span className="tnum font-mono text-[11px] font-semibold text-[#1E293B]">{riskScore}/100</span>
+              </div>
+              <div className="mt-2.5 flex h-3 w-full overflow-hidden rounded-full bg-slate-100">
+                {(riskBySev.HIGH || 0) > 0 && <div className="bg-red-600" style={{ width: `${((riskBySev.HIGH || 0) / Math.max(1, risks.length)) * 100}%` }} />}
+                {(riskBySev.MEDIUM || 0) > 0 && <div className="bg-amber-500" style={{ width: `${((riskBySev.MEDIUM || 0) / Math.max(1, risks.length)) * 100}%` }} />}
+                {(riskBySev.LOW || 0) > 0 && <div className="bg-[#0D9488]" style={{ width: `${((riskBySev.LOW || 0) / Math.max(1, risks.length)) * 100}%` }} />}
+              </div>
+              <div className="tnum mt-2 flex items-center gap-3 font-mono text-[10.5px] text-[#475569]">
+                <span><b className="text-red-600">{riskBySev.HIGH || 0}</b> HIGH</span>
+                <span><b className="text-amber-600">{riskBySev.MEDIUM || 0}</b> MED</span>
+                <span><b className="text-[#0F766E]">{riskBySev.LOW || 0}</b> LOW</span>
+              </div>
+            </Card>
+          </div>
+
+          {/* Middle row: Bottleneck bar chart + Risk table */}
+          <div className="grid gap-3 lg:grid-cols-2">
+            <Card className="p-4">
+              <div className="flex items-start justify-between gap-2">
+                <SectionTitle kicker="Structural Analysis" title="Critical bottlenecks & blast radius" hint="Ranked by fan-out, downstream reach, and binding formulas." />
+                <Link href="/dependencies" className="shrink-0 font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Explore →</Link>
+              </div>
+              <div className="mt-3.5 space-y-2.5">
+                {bottlenecks.length === 0 ? (
+                  <p className="py-4 text-[12.5px] text-[#475569]">No bottlenecks detected.</p>
+                ) : (
+                  bottlenecks.map((b: any, i: number) => {
+                    const pct = Math.max(6, Math.round((Number(b.score || 0) / maxBottleneck) * 100));
+                    return (
+                      <div key={i} className="rounded-md border border-slate-200/80 bg-[#F8F7F4] p-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                          <span className="truncate font-semibold text-[#1E293B]">
+                            <span className="mr-1.5 font-mono text-[11px] text-slate-400">{i + 1}.</span>
+                            {b.node?.name}
+                            <span className="ml-1.5 font-mono text-[10.5px] font-normal text-[#475569]">{b.node?.type}</span>
+                          </span>
+                          <span className="tnum shrink-0 font-mono text-[11px] font-semibold text-[#0F766E]">
+                            {b.score} · {b.downstream} down
+                          </span>
+                        </div>
+                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                          <div className="h-full rounded-full bg-[#0D9488]" style={{ width: `${pct}%` }} />
+                        </div>
+                        <p className="mt-1 text-[11.5px] text-[#475569]">{b.reason}</p>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </Card>
+
+            <Card className="p-4">
+              <div className="flex items-start justify-between gap-2">
+                <SectionTitle kicker="Risk Scan" title="Active hotspots & verification" hint="Deterministic findings linked directly to what-if simulations." />
+                <Link href="/optimization" className="shrink-0 font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Optimize →</Link>
+              </div>
+              <div className="mt-3 overflow-x-auto">
+                <table className="w-full text-left text-[12px]">
+                  <thead className="border-b border-slate-200 font-mono text-[10px] uppercase tracking-[0.08em] text-[#475569]">
+                    <tr>
+                      <th className="py-1.5 pr-2">Sev</th>
+                      <th className="py-1.5 pr-2">Finding</th>
+                      <th className="py-1.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {risks.map((r: any, i: number) => (
+                      <tr key={i} className="align-top hover:bg-slate-50/70">
+                        <td className="py-2 pr-2"><Badge tone={sevTone(r.severity)}>{r.severity}</Badge></td>
+                        <td className="py-2 pr-2">
+                          <p className="font-medium text-[#1E293B]">{r.detail}</p>
+                          {formatEvidence(r) && <p className="tnum mt-0.5 font-mono text-[10.5px] text-[#475569]">{formatEvidence(r)}</p>}
+                        </td>
+                        <td className="whitespace-nowrap py-2 text-right">
+                          {r.verify?.target && can(role, "simulation.write") ? <VerifyLink sim={r.verify} /> : <span className="font-mono text-[10.5px] text-slate-400">—</span>}
+                        </td>
+                      </tr>
+                    ))}
+                    {!risks.length && (
+                      <tr><td colSpan={3} className="py-4 text-[#475569]">No active risk hotspots detected.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          </div>
+
+          {/* Bottom row: Recommendations + Simulations + Audit table */}
+          <div className="grid gap-3 xl:grid-cols-3">
+            <Card className="p-4">
+              <SectionTitle kicker="Decision Queue" title="Recommended actions" />
+              <ul className="mt-3 divide-y divide-slate-100">
+                {recs.map((a: any, i: number) => (
+                  <li key={i} className="py-2.5 text-[12px]">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-semibold text-[#1E293B]">{a.action}</p>
+                      {a.simulation?.target && can(role, "simulation.write") && <VerifyLink sim={a.simulation} />}
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] text-[#475569]">{a.why}</p>
+                  </li>
+                ))}
+                {!recs.length && <li className="py-3 text-[12px] text-[#475569]">No actions required right now.</li>}
+              </ul>
+            </Card>
+
+            <Card className="p-4">
+              <div className="flex items-center justify-between">
+                <SectionTitle kicker="Decision Lab" title="Recent simulations" />
+                <Link href="/scenario-comparison" className="font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Compare →</Link>
+              </div>
+              <ul className="mt-3 divide-y divide-slate-100">
+                {sims.slice(0, 5).map((s: any) => (
+                  <li key={s.id} className="py-2 text-[12px]">
+                    <div className="flex items-center gap-2">
+                      <Badge tone={s.status === "done" ? "good" : "bad"}>{s.status}</Badge>
+                      <span className="truncate font-semibold text-[#1E293B]">{s.scenario_name}</span>
+                      <span className="tnum ml-auto font-mono text-[10.5px] text-[#475569]">v{s.base_graph_version ?? "?"} · {s.delta_fields ?? 0}Δ</span>
+                    </div>
+                    <p className="tnum mt-0.5 truncate font-mono text-[10.5px] text-[#475569]">
+                      {(s.changes || []).map((c: any) => `${c.target}=${c.value}`).join(", ") || "baseline"} · {s.duration_days ?? "?"}d
+                    </p>
+                  </li>
+                ))}
+                {!sims.length && <li className="py-3 text-[12px] text-[#475569]">No runs yet.</li>}
+              </ul>
+            </Card>
+
+            <Card className="p-4">
+              <SectionTitle kicker="Governance" title="Audit trail" />
+              <ul className="tnum mt-3 divide-y divide-slate-100 font-mono text-[11px]">
+                {changes.slice(0, 6).map((a: any) => (
+                  <li key={a.id} className="flex items-center gap-2 py-2">
+                    <span className="shrink-0 text-slate-400">{String(a.timestamp).slice(11, 16)}</span>
+                    <span className="shrink-0 font-semibold text-[#0F766E]">{a.action}</span>
+                    <span className="truncate text-[#475569]">{a.resource}</span>
+                  </li>
+                ))}
+                {!changes.length && <li className="py-3 font-sans text-[12px] text-[#475569]">No audit events recorded.</li>}
+              </ul>
+            </Card>
+          </div>
+        </>
+      )}
     </main>
   );
 }

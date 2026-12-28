@@ -24,7 +24,9 @@ _PG_ERROR = ""
 
 
 def _pg_url() -> str:
-    return os.environ.get("DATABASE_URL", "postgresql://xray:xray@localhost:5432/xray")
+    if "DATABASE_URL" in os.environ:
+        return os.environ["DATABASE_URL"].strip()
+    return "postgresql://xray:xray@localhost:5432/xray"
 
 
 def _pool_sizes() -> tuple[int, int, float]:
@@ -67,18 +69,11 @@ def _connect():
             pass
     except Exception:
         pass
+    if _POOL is not None and not getattr(_POOL, "closed", False):
+        return _POOL
     with _POOL_LOCK:
-        if _POOL is not None:
-            try:
-                with _POOL.connection(timeout=2.0) as c:
-                    c.execute("SELECT 1")
-                return _POOL
-            except Exception:
-                try:
-                    _POOL.close()
-                except Exception:
-                    pass
-                _POOL, _PG_OK = None, False
+        if _POOL is not None and not getattr(_POOL, "closed", False):
+            return _POOL
         if time.time() - _LAST_TRY < _RETRY_COOLDOWN:
             return None
         _LAST_TRY = time.time()
@@ -86,6 +81,9 @@ def _connect():
             import psycopg
             # Fast probe first: fail to memory in ~2s instead of blocking pool open.
             url = _pg_url()
+            if not url or url.lower() == "memory":
+                _PG_OK = False
+                return None
             sep = "&" if "?" in url else "?"
             probe_url = f"{url}{sep}connect_timeout=2"
             try:
@@ -101,9 +99,15 @@ def _connect():
                 max_size = 10
             pool = ConnectionPool(probe_url, min_size=1, max_size=max_size,
                                   timeout=2.0, open=True)
-            with pool.connection(timeout=2.0) as c:
-                with c.transaction():
-                    _ensure_schema(c)
+            # DDL lives in infra/postgres/init.sql + Alembic migrations.
+            # Never run _ensure_schema() on the runtime path: ALTER TABLE /
+            # CREATE POLICY takes ACCESS EXCLUSIVE and blocks live traffic
+            # when multiple workers boot or the pool recycles. Opt-in only
+            # for throwaway dev DBs: XRAY_ENSURE_SCHEMA=1.
+            if os.environ.get("XRAY_ENSURE_SCHEMA") == "1":
+                with pool.connection(timeout=2.0) as c:
+                    with c.transaction():
+                        _ensure_schema(c)
             _POOL, _PG_OK = pool, True
             _PG_ERROR = ""
             return pool
@@ -154,7 +158,12 @@ _JSONB_COLS = ("properties", "dependencies", "snapshot", "changes",
                "provenance", "source_docs")
 
 
-def _mirror_upsert(c, coll: str, obj: dict) -> None:
+def _mirror_upsert_in_txn(c, coll: str, obj: dict) -> None:
+    """Mirror write without opening its own transaction.
+
+    Caller must hold an outer transaction; failures raise so the caller can
+    isolate them in a savepoint (``with c.transaction():``).
+    """
     cols = _NORMALIZED_TABLES.get(coll)
     if not cols:
         return
@@ -174,15 +183,21 @@ def _mirror_upsert(c, coll: str, obj: dict) -> None:
             v = pjson.Jsonb(v)
         present.append(col)
         values.append(v)
+    if not present:
+        return
     placeholders = ",".join(["%s"] * len(present))
     col_list = ",".join(present)
     updates = ",".join(f"{c_} = EXCLUDED.{c_}" for c_ in present if c_ != "id")
     conflict = f"ON CONFLICT (id) DO UPDATE SET {updates}" if updates else "ON CONFLICT (id) DO NOTHING"
+    c.execute(
+        f"INSERT INTO {coll} ({col_list}) VALUES ({placeholders}) {conflict}",
+        tuple(values))
+
+
+def _mirror_upsert(c, coll: str, obj: dict) -> None:
     try:
         with c.transaction():
-            c.execute(
-                f"INSERT INTO {coll} ({col_list}) VALUES ({placeholders}) {conflict}",
-                tuple(values))
+            _mirror_upsert_in_txn(c, coll, obj)
     except Exception as e:
         # Missing table / type mismatch (uuid vs text ids): keep xray_store
         # authoritative and surface the mirror failure (non-fatal).
@@ -243,6 +258,44 @@ def insert(coll: str, ctx: dict, obj: dict) -> dict:
                       (coll, obj["id"], obj["tenant_id"], pjson.Jsonb(obj)))
             _mirror_upsert(c, coll, obj)
     return copy.deepcopy(obj)
+
+
+def insert_many(coll: str, ctx: dict, objs: list[dict]) -> list[dict]:
+    """Batch insert: one connection/transaction instead of O(N) rounds.
+
+    Primary xray_store rows go in a single executemany; each normalized
+    mirror still runs in its own savepoint so a mirror failure can never
+    break the primary write. Falls back to per-row memory writes offline.
+    """
+    prepared: list[dict] = []
+    for o in (objs or []):
+        d = copy.deepcopy(o)
+        d["id"] = d.get("id") or _new_id()
+        d["tenant_id"] = ctx["tenant_id"]
+        prepared.append(d)
+    if not prepared:
+        return []
+    pool = _connect()
+    if pool is None:
+        for d in prepared:
+            MEM[coll][d["id"]] = d
+        return copy.deepcopy(prepared)
+    import psycopg.types.json as pjson
+    with _scoped_conn(ctx["tenant_id"]) as c:
+        assert c is not None
+        c.executemany(
+            "INSERT INTO xray_store (collection, id, tenant_id, data) VALUES (%s,%s,%s,%s) "
+            "ON CONFLICT (collection, id) DO UPDATE SET data=EXCLUDED.data, updated_at=now()",
+            [(coll, d["id"], d["tenant_id"], pjson.Jsonb(d)) for d in prepared],
+        )
+        for d in prepared:
+            try:
+                with c.transaction():
+                    _mirror_upsert_in_txn(c, coll, d)
+            except Exception as e:
+                print(f"[store] normalized mirror skipped for {coll}: "
+                      f"{type(e).__name__}: {e}", flush=True)
+    return copy.deepcopy(prepared)
 
 
 def _read_normalized(coll: str, ctx: dict, _id: str | None = None) -> list[dict] | dict | None:
@@ -315,7 +368,7 @@ def list_all(coll: str, ctx: dict) -> list[dict]:
             rows_norm = _read_normalized(coll, ctx)
         except Exception:
             rows_norm = None
-        if rows_norm:
+        if rows_norm is not None:
             return rows_norm
     with _scoped_conn(ctx.get("tenant_id")) as c:
         assert c is not None

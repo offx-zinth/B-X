@@ -9,16 +9,23 @@ except Exception:  # offline/service import without package context
     def _validate_edge(t):  # type: ignore
         return t
 
-def compile_ir(ir: dict, ctx: dict, store_insert, store_list=None, store_update=None) -> dict:
+def compile_ir(ir: dict, ctx: dict, store_insert, store_list=None, store_update=None,
+               store_insert_many=None) -> dict:
     """store_* injected for testability. Nodes merge by type within a tenant,
     so separate uploads interconnect: orders.csv + suppliers.csv share ONE
-    Supplier node with edges from both files. Duplicate edges are skipped."""
+    Supplier node with edges from both files. Duplicate edges are skipped.
+
+    Batch path: when store_insert_many(coll, ctx, objs) is provided, new
+    nodes/edges flush in O(1) DB rounds instead of O(N) per-row inserts.
+    """
     created_nodes, created_edges = [], []
     type_to_id: dict[str, str] = {}
     known: dict[str, dict] = {}
     if store_list:
         for n in store_list("nodes", ctx):
             known.setdefault(n["type"], n)
+    pending_nodes: list[dict] = []
+    pending_index: list[str] = []  # ir type per pending obj (to wire type_to_id)
     for n in ir.get("nodes", []):
         normalized = n.get("properties") or {}
         kind = _norm_kind(n.get("kind", "Entity"))
@@ -45,21 +52,38 @@ def compile_ir(ir: dict, ctx: dict, store_insert, store_list=None, store_update=
                "properties": {"kind": kind, "examples": n.get("examples", [])[:1],
                               "record_count": 1, **normalized},
                "state": "active", "confidence": 0.85}
-        saved = store_insert("nodes", ctx, obj)
-        known[n["type"]] = saved
-        type_to_id[n["type"]] = saved["id"]; created_nodes.append(saved)
+        if store_insert_many:
+            pending_nodes.append(obj)
+            pending_index.append(n["type"])
+        else:
+            saved = store_insert("nodes", ctx, obj)
+            known[n["type"]] = saved
+            type_to_id[n["type"]] = saved["id"]; created_nodes.append(saved)
+    if pending_nodes:
+        assert store_insert_many is not None
+        saved_batch = store_insert_many("nodes", ctx, pending_nodes)
+        for typ, saved in zip(pending_index, saved_batch):
+            known[typ] = saved
+            type_to_id[typ] = saved["id"]; created_nodes.append(saved)
     seen_edges = set()
     if store_list:
         for e in store_list("edges", ctx):
             seen_edges.add((e["source_node"], e["target_node"], e["type"]))
+    pending_edges: list[dict] = []
     for e in ir.get("edges", []):
         s = type_to_id.get(e["source_type"]); t = type_to_id.get(e["target_type"])
         if not s or not t: continue
         etype = _validate_edge(e["type"])
         if (s, t, etype) in seen_edges: continue
         seen_edges.add((s, t, etype))
-        saved = store_insert("edges", ctx, {"source_node": s, "target_node": t, "type": etype, "properties": {"via": e.get("via","")}})
-        created_edges.append(saved)
+        obj = {"source_node": s, "target_node": t, "type": etype, "properties": {"via": e.get("via","")}}
+        if store_insert_many:
+            pending_edges.append(obj)
+        else:
+            saved = store_insert("edges", ctx, obj)
+            created_edges.append(saved)
+    if pending_edges and store_insert_many is not None:
+        created_edges.extend(store_insert_many("edges", ctx, pending_edges))
     return {"nodes": created_nodes, "edges": created_edges}
 
 def dependency_closure(node_id: str, edges: list[dict]) -> dict:

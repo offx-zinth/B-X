@@ -10,10 +10,23 @@ export default {
         mono: ["var(--font-mono)", "ui-monospace", "monospace"],
       },
       colors: {
-        paper: { 50: "#FAFAF9", 100: "#F5F5F4", 200: "#E7E5E4" },
+        // B-X Nexus: Teal, Slate & Off-White (60:30:10)
+        paper: { 50: "#F8F7F4", 100: "#F1F0EC", 200: "#E2E8F0" },
+        nexus: {
+          slate: "#1E293B",
+          grey: "#475569",
+          teal: "#0D9488",
+          "teal-dark": "#0F766E",
+          "teal-soft": "#CCFBF1",
+          surface: "#F8F7F4",
+        },
+        // Map legacy pine tokens to B-X Nexus Teal so all existing views stay unified.
         pine: {
-          50: "#ECFDF5", 100: "#D1FAE5",
-          600: "#059669", 700: "#047857", 800: "#065F46",
+          50: "#F0FDFA",
+          100: "#CCFBF1",
+          600: "#0D9488",
+          700: "#0F766E",
+          800: "#115E59",
         },
       },
     },

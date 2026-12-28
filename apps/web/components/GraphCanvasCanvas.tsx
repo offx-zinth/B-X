@@ -17,23 +17,34 @@ export default function GraphCanvasCanvas({ nodes, edges, selected, onSelect }: 
   const ref = useRef<HTMLCanvasElement>(null);
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const drag = useRef<{ sx: number; sy: number; vx: number; vy: number } | null>(null);
+  // Start empty: the worker effect below fills positions. The previous
+  // version ran computeLayout synchronously in the initializer, blocking
+  // first paint for 300+ node graphs.
   const [layout, setLayout] = useState<{ pos: Map<string, { x: number; y: number }> }>(() => ({
-    pos: new Map(Object.entries(computeLayout(nodes.map(n => ({ id: n.id })), edges).pos)),
+    pos: new Map(),
   }));
 
   useEffect(() => {
     let worker: Worker | null = null;
     let cancelled = false;
+    let seq = 0;
     const apply = (r: LayoutResult) => {
       if (!cancelled) setLayout({ pos: new Map(Object.entries(r.pos)) });
     };
+    const fallback = () => apply(computeLayout(nodes.map(n => ({ id: n.id })), edges));
     try {
       worker = new Worker(new URL("../lib/layout.worker.ts", import.meta.url));
-      worker.onmessage = ev => { if (ev.data?.layout) apply(ev.data.layout); };
-      worker.onerror = () => apply(computeLayout(nodes.map(n => ({ id: n.id })), edges));
-      worker.postMessage({ nodes: nodes.map(n => ({ id: n.id })), edges });
+      const cur = ++seq;
+      worker.onmessage = ev => {
+        if (cancelled) return;
+        if (ev.data?.seq != null && ev.data.seq !== cur) return;
+        if (ev.data?.layout) apply(ev.data.layout);
+        else fallback();
+      };
+      worker.onerror = () => fallback();
+      worker.postMessage({ nodes: nodes.map(n => ({ id: n.id })), edges, seq: cur });
     } catch {
-      apply(computeLayout(nodes.map(n => ({ id: n.id })), edges));
+      fallback();
     }
     return () => { cancelled = true; worker?.terminate(); };
   }, [nodes, edges]);
@@ -59,7 +70,7 @@ export default function GraphCanvasCanvas({ nodes, edges, selected, onSelect }: 
       const a = layout.pos.get(e.source_node), b = layout.pos.get(e.target_node);
       if (!a || !b) continue;
       if (b.x < vw.x0 - 200 || a.x > vw.x1 + 200 || a.y < vw.y0 - 200 || a.y > vw.y1 + 200) continue;
-      ctx.strokeStyle = "#D6D3D1";
+      ctx.strokeStyle = "#CBD5E1";
       ctx.beginPath();
       ctx.moveTo(a.x + 150, a.y + 26);
       ctx.bezierCurveTo((a.x + b.x) / 2, a.y + 26, (a.x + b.x) / 2, b.y + 26, b.x, b.y + 26);
@@ -71,16 +82,16 @@ export default function GraphCanvasCanvas({ nodes, edges, selected, onSelect }: 
       if (!p) continue;
       if (p.x < vw.x0 - 200 || p.x > vw.x1 + 200 || p.y < vw.y0 - 200 || p.y > vw.y1 + 200) continue;
       const isSel = selected?.id === n.id;
-      ctx.fillStyle = isSel ? "#ECFDF5" : "#FFFFFF";
-      ctx.strokeStyle = isSel ? "#047857" : "#E7E5E4";
+      ctx.fillStyle = isSel ? "#F0FDFA" : "#FFFFFF";
+      ctx.strokeStyle = isSel ? "#0D9488" : "#CBD5E1";
       ctx.lineWidth = isSel ? 2 : 1.2;
       ctx.beginPath();
-      (ctx as any).roundRect?.(p.x, p.y, 150, 52, 12) ?? ctx.rect(p.x, p.y, 150, 52);
+      (ctx as any).roundRect?.(p.x, p.y, 150, 52, 8) ?? ctx.rect(p.x, p.y, 150, 52);
       ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#1C1917";
+      ctx.fillStyle = "#1E293B";
       ctx.font = "600 12px sans-serif";
       ctx.fillText(n.name.slice(0, 18), p.x + 10, p.y + 38);
-      ctx.fillStyle = "#78716C";
+      ctx.fillStyle = "#475569";
       ctx.font = "600 10px sans-serif";
       ctx.fillText(n.type, p.x + 24, p.y + 20);
     }

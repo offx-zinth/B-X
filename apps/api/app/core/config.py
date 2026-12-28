@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     # --- AI provider abstraction ---
-    # LLM_PROVIDER: gemini | openai | none (deterministic offline fallback)
+    # LLM_PROVIDER: groq | gemini | openai | none (deterministic offline fallback)
     LLM_PROVIDER: str = "gemini"
     LLM_MODEL: str = "gemma-4-31b-it"
     LLM_API_KEY: str = ""
@@ -60,7 +60,8 @@ class Settings(BaseSettings):
     LLM_MAX_CONTEXT_NODES: int = 60
     LLM_TEMPERATURE: float = 0.0
 
-    # Gemini (used when LLM_PROVIDER=gemini and LLM_API_KEY is unset)
+    # Provider-specific keys (used when LLM_API_KEY is unset)
+    GROQ_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
     # Backwards-compatible with the previous OpenAI-only settings.
     OPENAI_BASE_URL: str = ""
@@ -105,7 +106,10 @@ settings = Settings()
 def resolved_key() -> str:
     if settings.LLM_API_KEY:
         return settings.LLM_API_KEY
-    if settings.LLM_PROVIDER == "gemini":
+    prov = (settings.LLM_PROVIDER or "").strip().lower()
+    if prov == "groq":
+        return settings.GROQ_API_KEY
+    if prov in ("gemini", "google", "vertex"):
         return settings.GEMINI_API_KEY
     return settings.OPENAI_API_KEY
 
@@ -113,6 +117,9 @@ def resolved_key() -> str:
 def resolved_base_url() -> str:
     if settings.LLM_BASE_URL:
         return settings.LLM_BASE_URL
-    if settings.LLM_PROVIDER == "openai":
+    prov = (settings.LLM_PROVIDER or "").strip().lower()
+    if prov == "groq":
+        return "https://api.groq.com/openai/v1"
+    if prov == "openai":
         return settings.OPENAI_BASE_URL
     return ""

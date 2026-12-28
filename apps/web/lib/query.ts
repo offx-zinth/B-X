@@ -46,3 +46,8 @@ export function useQuery<T>({ queryKey, queryFn, staleTime = 30_000 }: {
 export function invalidate(prefix: string) {
   for (const k of [...CACHE.keys()]) if (k.startsWith(prefix)) CACHE.delete(k);
 }
+
+export function clearQueryCache() {
+  CACHE.clear();
+  INFLIGHT.clear();
+}

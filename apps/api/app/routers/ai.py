@@ -1,14 +1,27 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from ..core.tenant import get_ctx
-from ..core.store import insert, list_all
+from ..core.store import get_user, insert, list_all
 from ..core import audit as auditlog
+from ..core import roles as RBAC
 from ..services import ai_orchestrator as ai
 from ..services.ai import agent as ai_agent
 from ..services.ai import tools as ai_tools
 from ..services import llm as llm
 
 router = APIRouter(prefix="/ai", tags=["ai"])
+
+
+def _user(ctx: dict) -> dict:
+    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
+    if not u:
+        raise HTTPException(401, "unknown user")
+    return u
+
+
+def _can_write_formula(ctx: dict) -> bool:
+    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
+    return bool(u and RBAC.can(u.get("role", "Viewer"), "formula.write"))
 
 
 class Ask(BaseModel):
@@ -22,7 +35,7 @@ class ToolArgs(BaseModel):
 
 
 @router.get("/tools")
-def tools():
+def tools(ctx: dict = Depends(get_ctx)):
     """Registered AI tools with their JSON schemas."""
     return [{"name": t.name, "description": t.description, "parameters": t.parameters}
             for t in ai_tools.registry()]
@@ -35,7 +48,7 @@ def status():
 
 
 @router.get("/models")
-def models():
+def models(ctx: dict = Depends(get_ctx)):
     """Models exposed by the active provider (empty for the offline client)."""
     return {"provider": llm.status()["provider"], "models": llm.list_models()}
 
@@ -107,8 +120,11 @@ def _deterministic_answer(question: str, ctx: dict) -> dict:
                 "provider": "deterministic", **ai.optimize(ctx, question)}
     if "formula" in q or "fulfill" in q or "revenue" in q or "backlog" in q or "capacity" in q:
         p = ai.propose_formula(ctx, question)
-        saved = insert("formulas", ctx, {**p, "created_by": "ai", "level": "AI_SUGGESTED"})
-        auditlog.record(ctx, "ai.propose_formula", f"formula:{saved['id']}", after={"target": saved["target"]})
+        if _can_write_formula(ctx):
+            saved = insert("formulas", ctx, {**p, "created_by": "ai", "level": "AI_SUGGESTED"})
+            auditlog.record(ctx, "ai.propose_formula", f"formula:{saved['id']}", after={"target": saved["target"]})
+        else:
+            saved = {**p, "created_by": "ai", "level": "AI_SUGGESTED", "read_only": True}
         return {"answer": "AI GENERATED FORMULA — review [Apply/Edit/Reject].",
                 "proposal": saved, "provider": "deterministic"}
     hits = ai.query_graph(ctx, question)
@@ -140,11 +156,14 @@ def _enrich(question: str, ctx: dict) -> dict:
         out.update(ai.find_risks(ctx))
     if "optim" in q:
         out.update(ai.optimize(ctx, question))
-    if "formula" in q or "fulfill" in q or "revenue" in q or "backlog" in q or "capacity" in q:
-        if "formula" in q:
-            p = ai.propose_formula(ctx, question)
+    if "formula" in q:
+        p = ai.propose_formula(ctx, question)
+        if _can_write_formula(ctx):
             saved = insert("formulas", ctx, {**p, "created_by": "ai", "level": "AI_SUGGESTED"})
+            auditlog.record(ctx, "ai.propose_formula", f"formula:{saved['id']}", after={"target": saved["target"]})
             out["proposal"] = saved
+        else:
+            out["proposal"] = {**p, "created_by": "ai", "level": "AI_SUGGESTED", "read_only": True}
     return out
 
 
@@ -162,6 +181,7 @@ def search_semantic(q: str, k: int = 10, ctx: dict = Depends(get_ctx)):
 
 @router.post("/optimize")
 def optimize(b: Ask, ctx: dict = Depends(get_ctx)):
+    RBAC.require(_user(ctx), "simulation.write")
     out = ai.optimize(ctx, b.question)
     auditlog.record(ctx, "ai.optimize", "ai:optimize", after={"goal": b.question})
     return out

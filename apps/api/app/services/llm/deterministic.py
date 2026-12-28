@@ -26,18 +26,18 @@ class DeterministicClient(LLMClient):
 
     def generate(self, messages: list[dict], tools: list[ToolSpec],
                  system: str = "") -> LLMResponse:
-        # Emit the plan exactly once. The agent then composes the final answer
-        # from those tool results, so there is nothing left to call.
-        if self._issued:
+        # Stateless check: emit the plan on round 1 only; once an assistant
+        # turn is present, tools have already executed and the agent composes
+        # the final answer from tool outputs.
+        if any(m.get("role") == "assistant" for m in (messages or [])):
             return LLMResponse(text="", provider=self.name, model=self.model,
                                finish_reason="STOP")
         question = ""
-        for m in reversed(messages or []):
+        for m in (messages or []):
             if m.get("role") == "user":
                 question = str(m.get("content", ""))
                 break
         plan = self._plan(question, {t.name for t in tools or []})
-        self._issued = True
         if not plan:
             return LLMResponse(text="", provider=self.name, model=self.model,
                                finish_reason="STOP")

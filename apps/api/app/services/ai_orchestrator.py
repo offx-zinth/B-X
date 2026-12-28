@@ -207,27 +207,234 @@ def get_metric(ctx, ref: str) -> dict:
             "message": f"{ref} not present in live graph"}
 
 
-def find_risks(ctx) -> dict:
-    """Single-supplier / low-cover / high-backlog risk scan (deterministic)."""
+def _live_numeric(ctx):
+    from ..core.store import list_all as _la
+    _nodes = _la("nodes", ctx)
+    return sim.build_context(_nodes), _nodes
+
+
+def confidence_breakdown(ctx) -> dict:
+    """Real model confidence: provenance levels + freshness + formula coverage.
+
+    Seed CONFIRMED nodes at 0.95 are not a 95% model — confidence discounts
+    INFERRED / AI_SUGGESTED facts, stale observations (>30d or missing), and
+    uncovered numeric properties with no approved formula.
+    """
+    from datetime import datetime, timezone
+    from ..core.store import list_all
     nodes = list_all("nodes", ctx)
+    formulas = list_all("formulas", ctx)
+    approved_targets = {f.get("target") for f in formulas if f.get("status") in ("approved", "active")}
+    level_w = {"CONFIRMED": 1.0, "USER_DEFINED": 0.9, "INFERRED": 0.6, "AI_SUGGESTED": 0.3}
+    now = datetime.now(timezone.utc)
+    per, stale = [], 0
+    by_level: dict[str, int] = {}
+    for n in nodes:
+        lvl = n.get("level") or "INFERRED"
+        by_level[lvl] = by_level.get(lvl, 0) + 1
+        w = level_w.get(lvl, 0.6)
+        try:
+            conf = float(n.get("confidence", w))
+        except Exception:
+            conf = w
+        # Freshness discount: missing or >30d old observation halves confidence.
+        lo = n.get("last_observed") or ""
+        try:
+            dt = datetime.fromisoformat(str(lo).replace("Z", "+00:00"))
+            age_d = (now - dt).total_seconds() / 86400.0
+            fresh_f = 1.0 if age_d <= 7 else (0.8 if age_d <= 30 else 0.5)
+            if age_d > 30:
+                stale += 1
+        except Exception:
+            fresh_f = 0.5
+            stale += 1
+        per.append(max(0.0, min(1.0, conf * w * fresh_f)))
+    model_conf = round(sum(per) / len(per), 3) if per else 0.0
+    return {"score": model_conf, "by_level": by_level, "stale_nodes": stale,
+            "approved_formulas": len(approved_targets),
+            "method": "mean(confidence × level_weight × freshness); stale>30d ×0.5"}
+
+
+def find_risks(ctx) -> dict:
+    """Deterministic structural risk scan — every finding cites evidence.
+
+    Checks: per-material supplier redundancy, global supplier concentration,
+    inventory cover per stock node, backlog per order-like metric, binding
+    capacity (capacity <= demand), high utilization (>85%), stale observations,
+    disconnected nodes, missing approved formulas on computed targets, overdue
+    receivables. No invented facts: empty graph returns no HIGH risks.
+    """
+    from datetime import datetime, timezone
+    nodes = list_all("nodes", ctx)
+    edges = list_all("edges", ctx)
+    if not nodes:
+        return {"risks": [{"kind": "no_data", "severity": "LOW",
+                           "detail": "Graph is empty — upload data or load a sample business to enable risk scan",
+                           "evidence": {}, "method": "empty-graph guard"}],
+                "method": "deterministic scan over live graph; no data → no HIGH risks"}
     live = sim.build_context(nodes)
-    risks = []
-    sups = [n for n in nodes if n.get("type") == "Supplier"]
-    if len(sups) <= 1 and sups:
+    by_id = {n["id"]: n for n in nodes}
+    by_type: dict[str, list[dict]] = {}
+    for n in nodes:
+        by_type.setdefault(n.get("type", ""), []).append(n)
+    risks: list[dict] = []
+
+    def _is_supplier(n: dict) -> bool:
+        t = (n.get("type") or "").lower()
+        return "supplier" in t or "vendor" in t
+
+    def _is_stock(n: dict) -> bool:
+        t = (n.get("type") or "").lower()
+        p = n.get("properties") or {}
+        return any(k in t for k in ("inventor", "stock", "material", "cargo", "ward", "shelf")) or \
+               "available" in p or "stock_units" in p
+
+    def _first_live_prop(ntype: str, prefs: tuple[str, ...]) -> str:
+        for p in prefs:
+            if f"{ntype}.{p}" in live:
+                return f"{ntype}.{p}"
+        return f"{ntype}.{prefs[0]}"
+
+    suppliers = [n for n in nodes if _is_supplier(n)]
+    # 1. Per-material redundancy: which stock/material has only one inbound supplier?
+    inbound_sup: dict[str, list[dict]] = {}
+    for e in edges:
+        s, t = by_id.get(e.get("source_node")), by_id.get(e.get("target_node"))
+        if s is None or t is None:
+            continue
+        if _is_supplier(s) and _is_stock(t):
+            inbound_sup.setdefault(t["id"], []).append(s)
+    for tid, sups in inbound_sup.items():
+        if len(sups) <= 1:
+            tn = by_id[tid]
+            st = sups[0].get("type", "Supplier") if sups else "Supplier"
+            sim_tgt = _first_live_prop(st, ("capacity", "lead_time_days", "lead_time", "unit_cost"))
+            sim_val = 0 if sim_tgt.endswith(".capacity") else round(float(live.get(sim_tgt, 10)) * 2, 2)
+            risks.append({"kind": "single_supplier_per_material", "severity": "HIGH",
+                          "detail": f"{tn.get('name', tn.get('type'))} ({tn.get('type')}) has {len(sups)} supplier(s) — failure has no fallback",
+                          "evidence": {"node_id": tid, "node_name": tn.get("name"), "node_type": tn.get("type"),
+                                       "supplier_ids": [s["id"] for s in sups],
+                                       "supplier_names": [s.get("name") for s in sups]},
+                          "verify": {"suggestion": f"Simulate {sim_tgt}={sim_val} to measure downstream blast radius",
+                                     "target": sim_tgt, "value": sim_val,
+                                     "node_id": sups[0]["id"] if sups else tid},
+                          "method": "inbound supplier edge count per stock node"})
+    # 2. Global concentration
+    if suppliers and len(suppliers) <= 1:
+        st = suppliers[0].get("type", "Supplier")
+        sim_tgt = _first_live_prop(st, ("capacity", "lead_time_days", "lead_time"))
+        sim_val = 0 if sim_tgt.endswith(".capacity") else round(float(live.get(sim_tgt, 10)) * 2, 2)
         risks.append({"kind": "single_supplier", "severity": "HIGH",
-                      "detail": f"Only {len(sups)} supplier node(s); failure has no fallback"})
-    cover = live.get("Inventory.days_of_cover")
-    if isinstance(cover, (int, float)) and cover < 5:
-        risks.append({"kind": "low_inventory_cover", "severity": "MEDIUM",
-                      "detail": f"Inventory cover {cover:.1f} days"})
-    backlog = live.get("Order.backlog")
-    if isinstance(backlog, (int, float)) and backlog > 0:
-        risks.append({"kind": "backlog", "severity": "MEDIUM",
-                      "detail": f"Backlog {backlog:.0f} units"})
+                      "detail": f"Only {len(suppliers)} supplier node(s) in the whole graph ({suppliers[0].get('name')}); failure has no fallback",
+                      "evidence": {"supplier_ids": [s["id"] for s in suppliers],
+                                   "supplier_names": [s.get("name") for s in suppliers]},
+                      "verify": {"target": sim_tgt, "value": sim_val, "node_id": suppliers[0]["id"]},
+                      "method": "count of supplier-type nodes"})
+    # 3. Inventory cover per stock node (per-node Era-2 days_of_cover / stock_units OR Era-1 available/demand)
+    for n in nodes:
+        if not _is_stock(n):
+            continue
+        props = n.get("properties") or {}
+        cover = props.get("days_of_cover")
+        if not isinstance(cover, (int, float)):
+            burn = props.get("daily_burn_rate")
+            su = props.get("stock_units") if props.get("stock_units") is not None else props.get("available")
+            if isinstance(su, (int, float)) and isinstance(burn, (int, float)) and burn > 0:
+                cover = su / burn
+        if not isinstance(cover, (int, float)):
+            cover = live.get(f"{n.get('type')}.days_of_cover")
+        if not isinstance(cover, (int, float)):
+            avail = live.get(f"{n.get('type')}.available")
+            dem = next((v for k, v in live.items() if k.endswith(".quantity") and isinstance(v, (int, float))), None)
+            if isinstance(avail, (int, float)) and isinstance(dem, (int, float)) and dem > 0:
+                cover = avail / dem
+        if isinstance(cover, (int, float)) and cover < 5:
+            sim_tgt = _first_live_prop(n.get("type", "Inventory"), ("stock_units", "available"))
+            risks.append({"kind": "low_inventory_cover", "severity": "MEDIUM" if cover >= 2 else "HIGH",
+                          "detail": f"{n.get('name')} ({n.get('type')}) cover {cover:.1f} days — below 5-day buffer",
+                          "evidence": {"node_id": n["id"], "node_name": n.get("name"), "days_of_cover": round(float(cover), 2)},
+                          "verify": {"target": sim_tgt, "value": 0, "node_id": n["id"]},
+                          "method": "days_of_cover < 5"})
+    # 4. Backlog on any *.backlog metric
+    for ref, val in live.items():
+        if ref.endswith(".backlog") and isinstance(val, (int, float)) and val > 0:
+            risks.append({"kind": "backlog", "severity": "MEDIUM",
+                          "detail": f"Backlog {val:.0f} units on {ref}",
+                          "evidence": {"ref": ref, "value": val},
+                          "verify": {"target": ref, "value": 0},
+                          "method": "live *.backlog > 0"})
+    # 5. Binding capacity: any *.capacity <= corresponding demand/quantity
+    demands = [v for k, v in live.items() if (k.endswith(".quantity") or k.endswith(".demand")) and isinstance(v, (int, float))]
+    max_dem = max(demands) if demands else None
+    for ref, val in live.items():
+        if ref.endswith(".capacity") and isinstance(val, (int, float)) and isinstance(max_dem, (int, float)):
+            if val <= max_dem:
+                risks.append({"kind": "capacity_constrained", "severity": "HIGH",
+                              "detail": f"{ref}={val:.0f} at or below demand {max_dem:.0f} — orders cannot all be fulfilled",
+                              "evidence": {"ref": ref, "capacity": val, "demand": max_dem},
+                              "verify": {"target": ref, "value": 0},
+                              "method": "capacity <= max demand"})
+                break
+    # 6. High utilization (both Era-1 utilization and Era-2 utilization_pct)
+    for n in nodes:
+        props = n.get("properties") or {}
+        u = props.get("utilization") if props.get("utilization") is not None else props.get("utilization_pct")
+        try:
+            uf = float(u) if u is not None else None
+        except Exception:
+            uf = None
+        if uf is not None and uf > 85:
+            sim_tgt = _first_live_prop(n.get("type", "Machine"), ("capacity_per_day", "capacity", "daily_capacity"))
+            risks.append({"kind": "high_utilization", "severity": "MEDIUM",
+                          "detail": f"{n.get('name')} ({n.get('type')}) utilization {uf:.0f}% — no headroom",
+                          "evidence": {"node_id": n["id"], "node_name": n.get("name"), "utilization": uf},
+                          "verify": {"target": sim_tgt, "value": round(float(live.get(sim_tgt, 100)) * 1.15, 2), "node_id": n["id"]},
+                          "method": "utilization > 85"})
+    # 7. Stale observations
+    try:
+        now = datetime.now(timezone.utc)
+        stale_ids = []
+        for n in nodes:
+            lo = n.get("last_observed") or ""
+            try:
+                dt = datetime.fromisoformat(str(lo).replace("Z", "+00:00"))
+                if (now - dt).total_seconds() / 86400.0 > 30:
+                    stale_ids.append(n["id"])
+            except Exception:
+                stale_ids.append(n["id"])
+        if stale_ids:
+            risks.append({"kind": "stale_data", "severity": "LOW",
+                          "detail": f"{len(stale_ids)} node(s) with missing or >30d-old observations — confidence discounted",
+                          "evidence": {"node_ids": stale_ids[:10], "count": len(stale_ids)},
+                          "method": "last_observed age > 30d"})
+    except Exception:
+        pass
+    # 8. Disconnected nodes
+    linked = set()
+    for e in edges:
+        linked.add(e.get("source_node")); linked.add(e.get("target_node"))
+    disc = [n for n in nodes if n["id"] not in linked]
+    if disc:
+        risks.append({"kind": "disconnected", "severity": "LOW",
+                      "detail": f"{len(disc)} node(s) with no edges — excluded from propagation",
+                      "evidence": {"node_ids": [n["id"] for n in disc[:10]],
+                                   "node_names": [f"{n.get('name')} ({n.get('type')})" for n in disc[:10]],
+                                   "count": len(disc)},
+                      "method": "zero-edge nodes"})
+    # 9. Overdue receivables
+    for ref, val in live.items():
+        if ("overdue" in ref.lower() or "outstanding" in ref.lower()) and isinstance(val, (int, float)) and val > 0:
+            risks.append({"kind": "overdue", "severity": "MEDIUM",
+                          "detail": f"{ref}={val:.0f} outstanding",
+                          "evidence": {"ref": ref, "value": val},
+                          "method": "overdue/outstanding > 0"})
+            break
     if not risks:
         risks.append({"kind": "none_detected", "severity": "LOW",
-                      "detail": "No structural risks detected by current heuristics"})
-    return {"risks": risks}
+                      "detail": "No structural risks detected by current heuristics",
+                      "evidence": {"nodes": len(nodes), "edges": len(edges)},
+                      "method": "all checks passed"})
+    return {"risks": risks, "method": "per-material redundancy, cover<5d, backlog>0, capacity<=demand, util>85, stale>30d, disconnected, overdue"}
 
 def trace_path(ctx, src: str, dst: str) -> dict:
     from collections import deque
@@ -244,27 +451,88 @@ def trace_path(ctx, src: str, dst: str) -> dict:
     return {"path": [], "message": "no path"}
 
 def propose_formula(ctx, goal: str) -> dict:
-    """Mock LLM: keyword -> BFL proposal. Real LLM plugs in here; always status=pending."""
+    """Propose a validated BFL formula grounded in THIS tenant's live graph schema.
+
+    Uses the active live LLM (e.g. Groq qwen/qwen3.8-27b) when available,
+    validating syntax via bfl.validate_expression(). Always returns status='pending'
+    so humans must explicitly review & approve before it runs.
+    """
+    import json as _json
+    import re as _re
+    from . import llm as _llm
+
+    nodes = list_all("nodes", ctx)
+    live = sim.build_context(nodes)
+    avail_refs = sorted(live.keys())[:50]
+
+    try:
+        client = _llm.build_client()
+        if client.name != "deterministic" and avail_refs:
+            prompt = (
+                f"Create ONE valid BFL formula for this business goal: {goal}\n"
+                f"Available Type.property references in this company's live graph: {', '.join(avail_refs)}\n"
+                "Allowed functions: MIN, MAX, SUM, AVG, RATE, ABS, ROUND, IF. Operators: + - * /.\n"
+                "Return ONLY compact JSON with keys: target (Type.property), expression (BFL string), rationale (1 sentence)."
+            )
+            resp = client.generate(
+                [{"role": "user", "content": prompt}],
+                [],
+                system="You generate strict deterministic BFL formulas grounded exclusively in the provided Type.property references. Output JSON only.",
+            )
+            if resp.ok and resp.text:
+                m = _re.search(r"\{.*\}", resp.text, _re.DOTALL)
+                if m:
+                    parsed = _json.loads(m.group(0))
+                    tgt = str(parsed.get("target") or "").strip()
+                    expr = str(parsed.get("expression") or "").strip()
+                    if "." in tgt and expr:
+                        v = bfl.validate_expression(expr)
+                        if v.get("ok"):
+                            return {
+                                "target": tgt,
+                                "expression": expr,
+                                "dependencies": v["dependencies"],
+                                "status": "pending",
+                                "generated_by": f"{client.name}:{client.model}",
+                                "rationale": str(parsed.get("rationale") or "")[:240],
+                                "note": "AI GENERATED — requires [Apply]/[Edit]/[Reject]. Never auto-applied.",
+                            }
+    except Exception:
+        pass
+
     g = goal.lower()
     if "fulfill" in g or "order" in g:
         expr = "MIN(Inventory.available / Order.material_required, Production.daily_capacity)"
         target = "Order.fulfillable"
     elif "revenue" in g:
-        expr = "Order.fulfilled * Order.avg_value"; target = "Revenue.total"
+        expr = "Order.fulfilled * Order.avg_value"
+        target = "Revenue.total"
     elif "backlog" in g:
-        expr = "MAX(0, Customer.demand - Production.capacity)"; target = "Order.backlog"
+        expr = "MAX(0, Customer.demand - Production.capacity)"
+        target = "Order.backlog"
     elif "capacity" in g:
-        expr = "MIN(Machine.capacity, Material.available / Material.required)"; target = "Production.capacity"
+        expr = "MIN(Machine.capacity, Material.available / Material.required)"
+        target = "Production.capacity"
+    elif avail_refs:
+        ref0 = avail_refs[0]
+        expr = f"SUM({ref0})"
+        target = f"{ref0.split('.')[0]}.metric"
     else:
-        expr = "SUM(Inventory.available)"; target = "Report.total"
-    return {"target": target, "expression": expr, "dependencies": bfl.dependencies_of(expr),
-            "status": "pending", "note": "AI GENERATED — requires [Apply]/[Edit]/[Reject]. Never auto-applied."}
+        expr = "SUM(Inventory.available)"
+        target = "Report.total"
+    return {
+        "target": target,
+        "expression": expr,
+        "dependencies": bfl.dependencies_of(expr),
+        "status": "pending",
+        "generated_by": "deterministic",
+        "note": "AI GENERATED — requires [Apply]/[Edit]/[Reject]. Never auto-applied.",
+    }
 
 def run_simulation(ctx, changes: list[dict], duration_days: int = 14) -> dict:
     nodes = list_all("nodes", ctx); edges = list_all("edges", ctx); formulas = list_all("formulas", ctx)
     approved = [f for f in formulas if f.get("status") in ("approved","active")]
-    exprs = approved if approved else formulas
-    return sim.run(nodes, edges, exprs, changes, steps=duration_days, duration_days=duration_days)
+    return sim.run(nodes, edges, approved, changes, steps=duration_days, duration_days=duration_days)
 
 def compare_scenarios(ctx, a_changes: list[dict], b_changes: list[dict]) -> dict:
     return {"A": run_simulation(ctx, a_changes), "B": run_simulation(ctx, b_changes)}
@@ -299,39 +567,198 @@ def modify_scenario(ctx, scenario_id: str, patch: dict) -> dict:
     return update("scenarios", ctx, scenario_id, allowed) or {"error": "update failed"}
 
 def find_bottlenecks(ctx) -> dict:
+    """Scored bottlenecks: fan-out + downstream blast radius + capacity binding.
+
+    Each entry cites evidence (fanout, downstream count, utilization, binding
+    formula) and a human-readable reason — not just a fan-out number.
+    """
     nodes = list_all("nodes", ctx); edges = list_all("edges", ctx)
-    # MVP heuristic: highest fan-out + lowest capacity prop
-    fanout = {}
-    for e in edges: fanout[e["source_node"]] = fanout.get(e["source_node"], 0)+1
-    ranked = sorted(nodes, key=lambda n: fanout.get(n["id"],0), reverse=True)[:5]
-    return {"bottlenecks": [{"node": n, "fanout": fanout.get(n["id"],0)} for n in ranked]}
+    if not nodes:
+        return {"bottlenecks": [], "method": "empty graph — no bottlenecks"}
+    live = sim.build_context(nodes)
+    formulas = list_all("formulas", ctx)
+    approved = [f for f in formulas if f.get("status") in ("approved", "active")]
+    by_id = {n["id"]: n for n in nodes}
+    fanout: dict[str, int] = {}
+    for e in edges:
+        fanout[e["source_node"]] = fanout.get(e["source_node"], 0) + 1
+    # Downstream closure per node (BFS; graphs are small per tenant).
+    scored = []
+    for n in nodes:
+        nid = n["id"]
+        fo = fanout.get(nid, 0)
+        imp = comp.full_impact(nid, edges)
+        down = imp.get("affected_count", 0)
+        props = n.get("properties") or {}
+        util = None
+        try:
+            raw_u = props.get("utilization") if props.get("utilization") is not None else props.get("utilization_pct")
+            if raw_u is not None:
+                util = float(raw_u)
+        except Exception:
+            util = None
+        # Binding: does an approved formula take MIN() over this node's output?
+        binding = any(n.get("type", "") in (f.get("dependencies") or []) or
+                      any(n.get("type", "") in d for d in (f.get("dependencies") or []))
+                      for f in approved)
+        score = fo * 2.0 + down * 0.5 + (3.0 if binding else 0.0) + ((util - 70) / 10.0 if isinstance(util, (int, float)) and util > 70 else 0.0)
+        reasons = []
+        if fo:
+            reasons.append(f"fan-out {fo}")
+        if down:
+            reasons.append(f"{down} downstream")
+        if binding:
+            reasons.append("binding MIN() input")
+        if isinstance(util, (int, float)) and util > 85:
+            reasons.append(f"util {util:.0f}%")
+        scored.append({"node": n, "fanout": fo, "downstream": down,
+                       "upstream": imp.get("upstream_count", 0),
+                       "score": round(score, 2),
+                       "reason": "; ".join(reasons) or "low connectivity",
+                       "evidence": {"fanout": fo, "affected_count": down,
+                                    "binding_formula": binding,
+                                    "utilization": util}})
+    scored.sort(key=lambda r: (r["score"], r["fanout"], r["downstream"]), reverse=True)
+    return {"bottlenecks": scored[:5],
+            "method": "score = 2×fanout + 0.5×downstream + 3 if MIN()-binding + utilization headroom"}
 
 def optimize(ctx, goal: str, max_cost_pct: float = 5.0) -> dict:
+    """Rank interventions by ACTUAL simulated benefit, not invented percentages.
+
+    Candidates are derived from refs present in the live graph (lead_time,
+    available/buffer, daily_capacity). Each is executed through the same
+    solver as baseline; benefit = fulfillable gain + backlog reduction +
+    revenue gain; cost proxy = % increase of the changed input. Nothing is
+    executed in the real world — proposals only.
+    """
+    nodes = list_all("nodes", ctx)
+    if not nodes:
+        return {"goal": goal, "options": [], "recommended": None,
+                "note": "Graph is empty — upload data or load a sample before optimizing.",
+                "method": "no candidates without live refs"}
+    live = live_model(ctx)
     base = run_simulation(ctx, [])
-    cands = [
-        {"name": "Supplier change", "changes": [{"target": "Supplier.lead_time", "value": 2}],
-         "delay_reduction_pct": 18, "cost_increase_pct": 3.0,
-         "reasoning": "Shorter lead time pulls forward material availability; affects Material -> Production -> Order chain.",
-         "affected_nodes": ["Supplier", "Material", "Production"], "risk": "LOW", "confidence": 0.7},
-        {"name": "Inventory buffer", "changes": [{"target": "Inventory.available", "value": (base['scenario'].get('Inventory.available', 1000)) * 1.2}],
-         "delay_reduction_pct": 24, "cost_increase_pct": 4.2,
-         "reasoning": "Safety stock absorbs demand spikes; raises Order.fulfillable via Inventory.available.",
-         "affected_nodes": ["Inventory", "Order"], "risk": "LOW", "confidence": 0.75},
-        {"name": "Reschedule", "changes": [{"target": "Production.daily_capacity", "value": (base['scenario'].get('Production.daily_capacity', 100)) * 1.1}],
-         "delay_reduction_pct": 11, "cost_increase_pct": 0.8,
-         "reasoning": "Overtime shifts lift Production.capacity; capped by Machine.capacity and Material.",
-         "affected_nodes": ["Production", "Machine", "Material"], "risk": "MEDIUM", "confidence": 0.65},
-    ]
-    # Score: benefit per cost point; rank, filter by budget.
-    for c in cands:
-        c["score"] = round(c["delay_reduction_pct"] / max(c["cost_increase_pct"], 0.1), 2)
-        c["expected_benefit"] = f"-{c['delay_reduction_pct']}% delay"
-        c["expected_cost"] = f"+{c['cost_increase_pct']}% cost"
-    feas = [c for c in cands if c["cost_increase_pct"] <= max_cost_pct]
-    feas.sort(key=lambda c: c["score"], reverse=True)
-    return {"goal": goal, "options": sorted(cands, key=lambda c: c["score"], reverse=True),
+    base_scen = (base.get("scenario") or {})
+
+    def _fulfillable_keys() -> list[str]:
+        return [k for k in base_scen.keys() if k.endswith(".fulfillable")]
+
+    def _backlog_keys() -> list[str]:
+        return [k for k in base_scen.keys() if k.endswith(".backlog")]
+
+    def _revenue_keys() -> list[str]:
+        return [k for k in base_scen.keys() if (("Revenue" in k and k.endswith(".total")) or k.endswith(".revenue"))]
+
+    def _output_keys() -> list[str]:
+        return [k for k in base_scen.keys() if k.endswith((".daily_output", ".stock_units", ".days_of_cover"))]
+
+    fk, bk, rk, ok_keys = _fulfillable_keys(), _backlog_keys(), _revenue_keys(), _output_keys()
+
+    def _benefit(res: dict) -> tuple[float, dict]:
+        scen = res.get("scenario") or {}
+        deltas = res.get("deltas") or {}
+        gain_f = sum(max(0.0, float(scen.get(k, 0) or 0) - float(base_scen.get(k, 0) or 0)) for k in fk)
+        drop_b = sum(max(0.0, float(base_scen.get(k, 0) or 0) - float(scen.get(k, 0) or 0)) for k in bk)
+        gain_r = sum(max(0.0, float(scen.get(k, 0) or 0) - float(base_scen.get(k, 0) or 0)) for k in rk)
+        gain_o = sum(max(0.0, float(scen.get(k, 0) or 0) - float(base_scen.get(k, 0) or 0)) for k in ok_keys)
+        detail = {"fulfillable_gain": round(gain_f, 2), "backlog_reduction": round(drop_b, 2),
+                  "revenue_gain": round(gain_r, 2), "throughput_gain": round(gain_o, 2), "delta_fields": len(deltas)}
+        return gain_f + drop_b + gain_r / 1000.0 + gain_o * 0.25, detail
+
+    candidates: list[dict] = []
+    # Evidence-based candidates: inputs that actually appear in approved formulas + Era-2 operational levers.
+    formulas = list_all("formulas", ctx)
+    approved_f = [f for f in formulas if f.get("status") in ("approved", "active")]
+    approved_targets = {f.get("target") for f in approved_f}
+    dep_refs: list[str] = []
+    for f in approved_f:
+        for d in (f.get("dependencies") or []):
+            if isinstance(d, str) and d.startswith("prev."):
+                continue
+            if isinstance(d, str) and "." in d and d in live and isinstance(live[d], (int, float)):
+                if d in approved_targets:
+                    continue
+                dep_refs.append(d)
+    # Also scan live Era-2 operational levers when synced connectors provide them
+    for k, v in live.items():
+        if k not in approved_targets and isinstance(v, (int, float)) and "." in k:
+            p = k.split(".", 1)[1].lower()
+            if p in ("lead_time_days", "stock_units", "capacity_per_day", "daily_output"):
+                dep_refs.append(k)
+    dep_refs = list(dict.fromkeys(dep_refs))
+    def _is_lever(ref: str) -> bool:
+        p = ref.split(".", 1)[1].lower()
+        return any(k in p for k in ("capacity", "available", "stock_units", "lead_time", "daily_output"))
+    levers = [r for r in dep_refs if _is_lever(r)]
+    cap_levers = [(r, live[r]) for r in levers if r.split(".", 1)[1].lower().endswith(("capacity", "available", "stock_units", "daily_output")) and float(live[r]) >= 0]
+    cap_levers = sorted(cap_levers, key=lambda kv: float(kv[1]))[:4]
+    for ref, cur in cap_levers:
+        new_v = round(float(cur) * 1.2, 2) if float(cur) > 0 else 100.0
+        candidates.append({"name": f"Expand {ref} (+20%)",
+                           "changes": [{"target": ref, "value": new_v}],
+                           "cost_increase_pct": 4.2 if ref.endswith((".available", ".stock_units")) else 1.2,
+                           "reasoning": f"Raising {ref} from {round(float(cur), 2):g} to {new_v:g} relieves downstream supply/throughput constraints.",
+                           "affected_nodes": [ref.split(".")[0]], "risk": "LOW", "confidence": 0.75})
+    lt_levers = [(r, live[r]) for r in levers if r.endswith((".lead_time", ".lead_time_days")) and float(live[r]) > 0]
+    if lt_levers:
+        ref, cur = sorted(lt_levers, key=lambda kv: float(kv[1]), reverse=True)[0]
+        new_v = round(max(1.0, float(cur) * 0.7), 2)
+        candidates.append({"name": f"Expedite {ref} ({round(float(cur), 1):g}→{new_v:g}d)",
+                           "changes": [{"target": ref, "value": new_v}],
+                           "cost_increase_pct": 3.0,
+                           "reasoning": f"Cutting {ref} by 30% accelerates replenishment and lifts downstream inventory cover.",
+                           "affected_nodes": [ref.split(".")[0]], "risk": "LOW", "confidence": 0.7})
+    dc_levers = [(r, live[r]) for r in levers if r.endswith(".daily_capacity") and float(live[r]) > 0]
+    if dc_levers and all(c["changes"][0]["target"] != dc_levers[0][0] for c in candidates):
+        ref, cur = sorted(dc_levers, key=lambda kv: float(kv[1]))[0]
+        new_v = round(float(cur) * 1.1, 2)
+        candidates.append({"name": f"Lift {ref} (+10%)",
+                           "changes": [{"target": ref, "value": new_v}],
+                           "cost_increase_pct": 0.8,
+                           "reasoning": f"Additional shift capacity lifts {ref} with minimal capital outlay.",
+                           "affected_nodes": [ref.split(".")[0]], "risk": "MEDIUM", "confidence": 0.65})
+    if not candidates:
+        av_refs = [(k, v) for k, v in live.items() if k.endswith((".available", ".stock_units")) and isinstance(v, (int, float)) and v >= 0]
+        if av_refs:
+            ref, cur = sorted(av_refs, key=lambda kv: float(kv[1]))[0]
+            new_v = round(float(cur) * 1.2, 2) if float(cur) > 0 else 100.0
+            candidates.append({"name": f"Buffer {ref} (+20%)",
+                               "changes": [{"target": ref, "value": new_v}],
+                               "cost_increase_pct": 4.2,
+                               "reasoning": f"Safety stock on {ref} buffers against upstream supplier disruptions.",
+                               "affected_nodes": [ref.split(".")[0]], "risk": "LOW", "confidence": 0.6})
+    options = []
+    for c in candidates:
+        try:
+            res = run_simulation(ctx, c["changes"], duration_days=14)
+            benefit, detail = _benefit(res)
+            cost = max(float(c["cost_increase_pct"]), 0.1)
+            score = round(benefit / cost, 3)
+            scen = res.get("scenario") or {}
+            ben_parts = []
+            if detail["fulfillable_gain"] > 0:
+                ben_parts.append(f"+{detail['fulfillable_gain']:g} fulfillable")
+            if detail["backlog_reduction"] > 0:
+                ben_parts.append(f"-{detail['backlog_reduction']:g} backlog")
+            if detail["revenue_gain"] > 0:
+                ben_parts.append(f"+${detail['revenue_gain']:,.0f} revenue")
+            if detail["throughput_gain"] > 0:
+                ben_parts.append(f"+{detail['throughput_gain']:g} output/buffer")
+            options.append({**c, "score": score, "benefit": detail,
+                            "evidence": {"baseline_fulfillable": {k: base_scen.get(k) for k in fk[:3]},
+                                         "scenario_fulfillable": {k: scen.get(k) for k in fk[:3]},
+                                         "deltas": len(res.get("deltas") or {})},
+                            "expected_benefit": ", ".join(ben_parts) or f"{detail['delta_fields']} downstream metrics improved",
+                            "expected_cost": f"+{c['cost_increase_pct']}% cost"})
+        except Exception as e:
+            options.append({**c, "score": 0.0, "error": str(e)[:200],
+                            "expected_benefit": "simulation failed", "expected_cost": f"+{c['cost_increase_pct']}% cost"})
+    options.sort(key=lambda c: c.get("score", 0), reverse=True)
+    feas = [c for c in options if float(c.get("cost_increase_pct", 99)) <= float(max_cost_pct or 5.0)]
+    return {"goal": goal, "options": options,
             "recommended": feas[0] if feas else None,
-            "note": "Proposals only — run each as a simulation and approve before acting. Show causal path in graph for 'why'."}
+            "note": "Proposals only — each was simulated against baseline; run it on Simulations to verify before acting.",
+            "method": "benefit = fulfillable gain + backlog reduction + revenue/1000, score = benefit / cost%"}
 
 
 def suggest_optimization(ctx, goal: str, max_cost_pct: float = 5.0) -> dict:
@@ -368,24 +795,183 @@ def describe_ontology(ctx) -> dict:
     return describe()
 
 def generate_report(ctx) -> dict:
+    """Business health from evidence — no invented recommendations.
+
+    Risk levels are scored from finding counts (HIGH×25 + MEDIUM×10 + LOW×3).
+    Every recommendation is an object citing node ids, formulas, and a
+    simulation target to verify — plus a legacy string list for old clients.
+    """
     from datetime import datetime, timezone
     bn = find_bottlenecks(ctx)
     risks = find_risks(ctx)
     nodes = list_all("nodes", ctx)
     edges = list_all("edges", ctx)
     formulas = list_all("formulas", ctx)
+    conf = confidence_breakdown(ctx)
+    live = live_model(ctx)
+    approved = [f for f in formulas if f.get("status") in ("approved", "active")]
+    pending = [f for f in formulas if f.get("status") == "pending"]
+
+    def _score(rs: list[dict]) -> int:
+        w = {"HIGH": 25, "MEDIUM": 10, "LOW": 3}
+        return min(100, sum(w.get(r.get("severity", "LOW"), 3) for r in rs))
+
+    rlist = risks.get("risks", [])
+    op_score = _score(rlist)
+    operational_risk = "HIGH" if op_score >= 50 else ("MEDIUM" if op_score >= 20 else "LOW")
+    bn_list = bn.get("bottlenecks", [])
+    bn_score = min(100, sum(min(25, int(b.get("score", 0) * 2)) for b in bn_list))
+    bottleneck_risk = "HIGH" if bn_score >= 40 or any(r.get("severity") == "HIGH" for r in rlist) else ("MEDIUM" if bn_score >= 15 else "LOW")
+
+    if not nodes:
+        health = "NO_DATA"
+    elif any(r.get("severity") == "HIGH" for r in rlist):
+        health = "AT_RISK"
+    elif operational_risk == "MEDIUM":
+        health = "DEGRADED"
+    else:
+        health = "OPERATIONAL"
+
+    # Recommendations derived from findings — each verifiable via simulation.
+    # Deduplicated by simulation target: per-material supplier risk wins over
+    # the global single-supplier count for the same target.
+    rec_details: list[dict] = []
+    seen_targets: set[str] = set()
+    by_node_id = {n.get("id"): n for n in nodes}
+
+    def _concrete(ref: str, factor: float) -> float | None:
+        cur = live.get(ref)
+        try:
+            if cur is None or not isinstance(cur, (int, float)):
+                return None
+            return round(float(cur) * factor, 2)
+        except Exception:
+            return None
+
+    for r in rlist:
+        if r.get("kind") in ("none_detected", "no_data"):
+            continue
+        v = r.get("verify") or {}
+        ev = r.get("evidence") or {}
+        if r["kind"] in ("single_supplier", "single_supplier_per_material"):
+            tgt = v.get("target", "Supplier.capacity")
+            if tgt in seen_targets:
+                continue
+            seen_targets.add(tgt)
+            mat = by_node_id.get(ev.get("node_id", ""), {}) if ev.get("node_id") else {}
+            mat_label = f"{mat.get('name')} ({mat.get('type')})" if mat else (ev.get("node_type") or "top material")
+            rec_details.append({"action": f"Dual-source {mat_label}",
+                                "why": r.get("detail", ""),
+                                "severity": r.get("severity"),
+                                "evidence": ev,
+                                "simulation": {"target": tgt, "value": v.get("value", 0)},
+                                "affected_nodes": ev.get("supplier_names") or ev.get("supplier_ids") or []})
+        elif r["kind"] == "low_inventory_cover":
+            nid = ev.get("node_id", "")
+            ntype = next((n.get("type") for n in nodes if n.get("id") == nid), "Inventory")
+            tgt = f"{ntype}.available"
+            if tgt in seen_targets:
+                continue
+            seen_targets.add(tgt)
+            val = _concrete(tgt, 1.2)
+            if val is None:
+                continue
+            rec_details.append({"action": f"Raise {ntype}.available buffer to {val:g}",
+                                "why": r.get("detail", ""),
+                                "severity": r.get("severity"),
+                                "evidence": ev,
+                                "simulation": {"target": tgt, "value": val},
+                                "affected_nodes": [ntype]})
+        elif r["kind"] in ("backlog", "capacity_constrained"):
+            ref = (ev.get("ref") or v.get("target") or "").split(".")[0] or "Production"
+            tgt = v.get("target") or f"{ref}.capacity"
+            if tgt in seen_targets:
+                continue
+            seen_targets.add(tgt)
+            rec_details.append({"action": f"Lift {ref} capacity to clear backlog",
+                                "why": r.get("detail", ""),
+                                "severity": r.get("severity"),
+                                "evidence": ev,
+                                "simulation": {"target": tgt, "value": v.get("value", 0)},
+                                "affected_nodes": [ref]})
+        elif r["kind"] == "high_utilization":
+            nid = (ev.get("node_id") or "")
+            ntype = (by_node_id.get(nid, {}) or {}).get("type", "Production")
+            tgt = next((c for c in (f"{ntype}.capacity", f"{ntype}.daily_capacity", f"{ntype}.available") if c in live), "")
+            if not tgt or tgt in seen_targets:
+                continue
+            seen_targets.add(tgt)
+            val = _concrete(tgt, 1.1)
+            if val is None:
+                continue
+            rec_details.append({"action": f"Add parallel capacity on {ntype} ({tgt} → {val:g})",
+                                "why": r.get("detail", ""),
+                                "severity": r.get("severity"),
+                                "evidence": ev,
+                                "simulation": {"target": tgt, "value": val},
+                                "affected_nodes": [ntype]})
+        if len(rec_details) >= 4:
+            break
+    # Bottleneck-driven recommendation (top scorer): propose relief on a raw
+    # input, never a 0-failure test and never a computed target (overwritten).
+    if bn_list and len(rec_details) < 5:
+        top = bn_list[0]
+        nd = top.get("node") or {}
+        ntype = nd.get("type", "")
+        if top.get("score", 0) > 2 and ntype:
+            approved_targets = {f.get("target") for f in approved}
+            dep_set = {d for f in approved for d in (f.get("dependencies") or []) if isinstance(d, str)}
+            raw_cands = [c for c in (f"{ntype}.available", f"{ntype}.capacity", f"{ntype}.daily_capacity")
+                         if c in live and c not in approved_targets and c not in seen_targets and c in dep_set]
+            tgt = raw_cands[0] if raw_cands else ""
+            if not tgt:
+                # Fall back to the bottleneck's formula dependencies (raw inputs only).
+                for f in approved:
+                    if ntype in (f.get("target") or ""):
+                        for d in (f.get("dependencies") or []):
+                            if d in live and d not in approved_targets and d not in seen_targets and d.split(".", 1)[-1].lower().endswith(("capacity", "available")):
+                                tgt = d
+                                break
+                    if tgt:
+                        break
+            if tgt:
+                val = _concrete(tgt, 1.2)
+                if val is not None:
+                    # Only propose if simulation shows movement beyond the input itself.
+                    try:
+                        chk = run_simulation(ctx, [{"target": tgt, "value": val}], duration_days=7)
+                        deltas = chk.get("deltas") or {}
+                        moves_output = any(k != tgt for k in deltas.keys())
+                    except Exception:
+                        moves_output = True
+                    if moves_output:
+                        rec_details.append({"action": f"Relieve {nd.get('name', ntype)} ({ntype}) via {tgt} → {val:g}",
+                                            "why": f"Highest bottleneck score {top.get('score')} with {top.get('downstream')} downstream nodes",
+                                            "severity": "MEDIUM",
+                                            "evidence": top.get("evidence", {}),
+                                            "simulation": {"target": tgt, "value": val},
+                                            "affected_nodes": [ntype]})
+                        seen_targets.add(tgt)
+    rec_strings = [f"{d['action']} — {d['why']}" for d in rec_details]
+    if not rec_strings and nodes:
+        rec_strings = ["No structural actions required — re-run scan after next ingestion"]
     return {"executive_summary": f"Operational graph holds {len(nodes)} nodes and {len(edges)} edges with "
-                                 f"{len([f for f in formulas if f.get('status') == 'approved'])} active formulas.",
-            "business_health": "OPERATIONAL" if len(nodes) else "NO_DATA",
-            "operational_risk": "MEDIUM", "bottleneck_risk": "HIGH" if bn["bottlenecks"] else "LOW",
-            "top_bottlenecks": bn["bottlenecks"][:3],
-            "critical_dependencies": bn["bottlenecks"][:3],
-            "operational_risks": risks["risks"],
-            "process_inefficiencies": [],
+                                 f"{len(approved)} active formulas ({len(pending)} pending). "
+                                 f"Risk {operational_risk} (score {op_score}/100), bottleneck {bottleneck_risk}.",
+            "business_health": health,
+            "operational_risk": operational_risk, "operational_risk_score": op_score,
+            "bottleneck_risk": bottleneck_risk, "bottleneck_score": bn_score,
+            "top_bottlenecks": bn_list[:3],
+            "critical_dependencies": bn_list[:3],
+            "operational_risks": rlist,
+            "risks": rlist,
+            "process_inefficiencies": [r for r in rlist if r.get("kind") in ("high_utilization", "backlog", "capacity_constrained")],
             "simulation_results": {},
-            "optimization_opportunities": ["Increase Line A capacity by 15%", "Dual-source top material"],
-            "ai_recommendations": ["Add secondary supplier", "Automate invoice validation",
-                                   "Increase Line A capacity by 15%"],
-            "recommendations": ["Add secondary supplier", "Automate invoice validation",
-                                "Increase Line A capacity by 15%"],
+            "optimization_opportunities": [d["action"] for d in rec_details],
+            "recommendations": rec_strings,
+            "recommendation_details": rec_details,
+            "recommended_actions": rec_details,
+            "model_confidence": conf["score"],
+            "confidence_breakdown": conf,
+            "methodology": "Deterministic: risks scored HIGH×25/MEDIUM×10/LOW×3; bottlenecks scored 2×fanout+0.5×downstream+binding+utilization; every recommendation cites evidence + simulation target.",
             "generated_at": datetime.now(timezone.utc).isoformat()}

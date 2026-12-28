@@ -13,7 +13,7 @@ except ImportError:  # local test env without slowapi: degrade to no rate limiti
     _LIMITER = None
     _HAS_LIMITER = False
 
-from .routers import auth, ingest, graph, formulas, simulations, ai, dashboard, reports, system
+from .routers import auth, ingest, graph, formulas, simulations, ai, dashboard, reports, system, operations, integrations
 from .core.observability import ObservabilityMiddleware
 from .core.store import backend, store_error
 from .core.config import settings
@@ -77,7 +77,7 @@ def ready():
 
 
 _ROUTERS = [auth.router, ingest.router, graph.router, formulas.router,
-            simulations.router, ai.router, dashboard.router, reports.router, system.router]
+            simulations.router, ai.router, dashboard.router, reports.router, system.router, operations.router, integrations.router]
 
 for _r in _ROUTERS:
     app.include_router(_r)

@@ -32,9 +32,10 @@ def build_client() -> LLMClient:
             client = GeminiClient(model, api_key=api_key, vertexai=(provider == "vertex"))
             if not getattr(client, "available", False):
                 client = None
-        elif provider == "openai" and api_key:
+        elif provider in ("groq", "openai") and (api_key or resolved_base_url()):
             from .openai_compat import OpenAICompatClient
-            client = OpenAICompatClient(model, api_key=api_key, base_url=resolved_base_url())
+            base = resolved_base_url() or ("https://api.groq.com/openai/v1" if provider == "groq" else "https://api.openai.com/v1")
+            client = OpenAICompatClient(model, api_key=api_key, base_url=base, provider_name=provider)
             if not getattr(client, "available", False):
                 client = None
         if client is None:

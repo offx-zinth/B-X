@@ -2,6 +2,8 @@
 Refs: Type.property (e.g. Inventory.available). Fns: SUM AVG MIN MAX IF ABS ROUND COUNT RATE DELTA CLAMP.
 Deterministic: no I/O, no randomness, no arbitrary Python/JS. Missing refs resolve to 0.0
 with a warning (never silently invented — warnings are returned explicitly).
+Comparisons are single only: chained relations (a > b > c) are rejected —
+use explicit AND / parentheses instead of relying on left-assoc reduction.
 """
 from __future__ import annotations
 import re, math
@@ -53,10 +55,15 @@ class Parser:
         if self.peek() is not None: raise ValueError(f"unexpected token {self.peek()}")
         return v
     def cmp(self):
+        # Single comparison only. Chained relations (a > b > c) are rejected:
+        # left-assoc boolean reduction (True > c) is surprising vs Python's
+        # chained semantics, so require explicit AND / parentheses instead.
         l = self.add()
-        while self.peek() in (">","<",">=","<=","=","==","!="):
+        if self.peek() in (">","<",">=","<=","=","==","!="):
             op = self.eat(); r = self.add()
             l = (l > r) if op==">" else (l < r) if op=="<" else (l>=r) if op==">=" else (l<=r) if op=="<=" else (1.0 if l==r else 0.0) if op in ("=","==") else (1.0 if l!=r else 0.0)
+            if self.peek() in (">","<",">=","<=","=","==","!="):
+                raise ValueError("chained comparisons not supported; use explicit AND / parentheses")
         return l
     def add(self):
         l = self.mul()
@@ -251,10 +258,12 @@ def validate_units(expr: str, unit_lookup: dict[str, str] | None = None) -> dict
             return fam
         def cmp(self):
             l = self.add()
-            while self.peek() in (">", "<", ">=", "<=", "=", "==", "!="):
+            if self.peek() in (">", "<", ">=", "<=", "=", "==", "!="):
                 op = self.eat(); r = self.add()
                 if not _check_same_family(l, r):
                     raise ValueError(f"unit mismatch: cannot compare {l} {op} {r}")
+                if self.peek() in (">", "<", ">=", "<=", "=", "==", "!="):
+                    raise ValueError("chained comparisons not supported; use explicit AND / parentheses")
                 l = "ratio"  # comparisons yield boolean/ratio
             return l
         def add(self):

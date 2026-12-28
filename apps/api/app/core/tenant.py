@@ -31,6 +31,9 @@ def get_ctx(request: Request, authorization: str = Header(default="")) -> dict:
                 raise HTTPException(401, "invalid token")
     if data is None:
         raise HTTPException(401, "missing bearer token")
+    tok_type = data.get("typ")
+    if tok_type and tok_type != "access":
+        raise HTTPException(401, "invalid token type")
     if not data.get("tenant_id") or not data.get("sub"):
         raise HTTPException(401, "tenant scope missing")
     return {"tenant_id": data["tenant_id"], "user_id": data["sub"],

@@ -108,11 +108,13 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                 except Exception:
                     pass
         dur = (time.perf_counter() - start) * 1000
+        route_obj = request.scope.get("route")
+        route_label = getattr(route_obj, "path", None) or request.url.path[:64]
         METRICS["requests"] += 1
-        METRICS[f"route:{request.url.path}"] += 1
+        METRICS[f"route:{route_label}"] += 1
         if _PROM and HTTP_HIST is not None:
             try:
-                HTTP_HIST.labels(method=request.method, path=request.url.path[:64],
+                HTTP_HIST.labels(method=request.method, path=route_label[:64],
                                  status=str(status)).observe(dur / 1000.0)
             except Exception:
                 pass

@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from ..core.tenant import get_ctx
-from ..core.store import insert, list_all, update, get
+from ..core.store import insert, list_all, update, get, delete as sdelete
 from ..core import audit as auditlog
 from ..core import roles as RBAC
 from ..core import versions as ver
+from ..core import http_cache as hc
 from ..services import formula_engine as bfl
 
 router = APIRouter(prefix="/formulas", tags=["formulas"])
@@ -40,10 +41,11 @@ def create(b: FIn, ctx: dict = Depends(get_ctx)):
     return rec
 
 @router.get("/")
-def all(ctx: dict = Depends(get_ctx), limit: int = 200, offset: int = 0):
+def all(request: Request, ctx: dict = Depends(get_ctx), limit: int = 200, offset: int = 0):
     rows = list_all("formulas", ctx)
     limit = max(1, min(int(limit or 200), 500)); offset = max(0, int(offset or 0))
-    return rows[offset:offset + limit]
+    payload = rows[offset:offset + limit]
+    return hc.json_response(request, ctx["tenant_id"], ver.current_version(ctx), payload)
 
 @router.post("/{fid}/approve")
 def approve(fid: str, ctx: dict = Depends(get_ctx)):
@@ -61,13 +63,24 @@ def approve(fid: str, ctx: dict = Depends(get_ctx)):
 
 @router.post("/{fid}/reject")
 def reject(fid: str, ctx: dict = Depends(get_ctx)):
-    RBAC.require(_user(ctx), "formula.write")
     f = get("formulas", ctx, fid)
     if not f: raise HTTPException(404, "not found")
+    # Rejecting an already-approved production formula requires Admin/Owner approval privileges.
+    RBAC.require(_user(ctx), "formula.approve" if f.get("status") == "approved" else "formula.write")
     out = update("formulas", ctx, fid, {"status": "rejected"})
     auditlog.record(ctx, "formula.reject", f"formula:{fid}", before={"status": f["status"]},
                      after={"status": "rejected"})
     return out
+
+
+@router.delete("/{fid}")
+def remove(fid: str, ctx: dict = Depends(get_ctx)):
+    f = get("formulas", ctx, fid)
+    if not f: raise HTTPException(404, "not found")
+    RBAC.require(_user(ctx), "formula.approve" if f.get("status") == "approved" else "formula.write")
+    sdelete("formulas", ctx, fid)
+    auditlog.record(ctx, "formula.delete", f"formula:{fid}", before={"target": f.get("target"), "status": f.get("status")})
+    return {"deleted": True, "id": fid}
 
 @router.patch("/{fid}")
 def edit(fid: str, b: FEdit, ctx: dict = Depends(get_ctx)):

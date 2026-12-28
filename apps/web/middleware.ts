@@ -1,28 +1,70 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-// Edge guard: protected workspaces require an auth signal before render.
-// HttpOnly access_token cookie (browser sessions) or a stored bearer session
-// (API clients) both satisfy it; the API remains the authority for validity.
-const PROTECTED = ["/workspace", "/dashboard", "/simulations", "/reports", "/optimization", "/settings", "/data"];
+// Enterprise auth gate: B-X Nexus is private operating software — not a public website.
+// Unauthenticated requests go straight to /login (no broken public navbar or empty views).
+const PROTECTED = [
+  "/dashboard",
+  "/analytics",
+  "/reports",
+  "/data-explorer",
+  "/workspace",
+  "/intelligence",
+  "/dependencies",
+  "/simulations",
+  "/optimization",
+  "/scenario-comparison",
+  "/operations",
+  "/workflows",
+  "/approvals",
+  "/data-sources",
+  "/settings",
+  "/data",
+];
 
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
+  const cookie = req.cookies.get("access_token") || req.cookies.get("xray_session");
+  const header = req.headers.get("authorization") || "";
+  const hasAuth = Boolean(cookie || header.startsWith("Bearer "));
+
+  if (pathname === "/") {
+    const url = req.nextUrl.clone();
+    url.pathname = hasAuth ? "/dashboard" : "/login";
+    return NextResponse.redirect(url);
+  }
+
   if (!PROTECTED.some(p => pathname === p || pathname.startsWith(p + "/"))) {
     return NextResponse.next();
   }
-  const cookie = req.cookies.get("access_token") || req.cookies.get("xray_session");
-  const header = req.headers.get("authorization") || "";
-  if (!cookie && !header.startsWith("Bearer ")) {
+
+  if (!hasAuth) {
     const url = req.nextUrl.clone();
     url.pathname = "/login";
-    url.searchParams.set("next", pathname);
+    url.searchParams.set("next", pathname + (req.nextUrl.search || ""));
     return NextResponse.redirect(url);
   }
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: ["/workspace/:path*", "/dashboard/:path*", "/simulations/:path*", "/reports/:path*",
-            "/optimization/:path*", "/settings/:path*", "/data/:path*"],
+  matcher: [
+    "/",
+    "/dashboard/:path*",
+    "/analytics/:path*",
+    "/reports/:path*",
+    "/data-explorer/:path*",
+    "/workspace/:path*",
+    "/intelligence/:path*",
+    "/dependencies/:path*",
+    "/simulations/:path*",
+    "/optimization/:path*",
+    "/scenario-comparison/:path*",
+    "/operations/:path*",
+    "/workflows/:path*",
+    "/approvals/:path*",
+    "/data-sources/:path*",
+    "/settings/:path*",
+    "/data/:path*",
+  ],
 };

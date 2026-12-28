@@ -20,7 +20,7 @@ PG_URL = os.environ.get("XRAY_TEST_PG", "")
 if PG_URL:
     os.environ["DATABASE_URL"] = PG_URL
 else:
-    os.environ.pop("DATABASE_URL", None)
+    os.environ["DATABASE_URL"] = "memory"
 
 _TRUNCATE = ["audit_log", "simulation_runs", "scenarios", "graph_versions",
              "formulas", "node_states", "edges", "nodes", "data_sources",

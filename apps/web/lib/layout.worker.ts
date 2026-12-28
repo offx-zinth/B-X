@@ -17,11 +17,19 @@ function computeLayout(nodes: LayoutNode[], edges: LayoutEdge[]) {
   if (seeds.length === 0 && nodes.length) seeds.push(nodes[0].id);
   seeds.forEach(id => depth.set(id, 0));
   const q = [...seeds];
-  while (q.length) {
+  let guard = 0;
+  const maxOps = Math.max(256, nodes.length * 12);
+  while (q.length && guard < maxOps) {
+    guard += 1;
     const cur = q.shift()!;
+    const curD = depth.get(cur) || 0;
+    if (curD >= nodes.length) continue;
     for (const nxt of adj.get(cur) || []) {
-      const d = (depth.get(cur) || 0) + 1;
-      if (d > (depth.get(nxt) ?? -1)) { depth.set(nxt, d); q.push(nxt); }
+      const d = curD + 1;
+      if (d > (depth.get(nxt) ?? -1) && d < nodes.length) {
+        depth.set(nxt, d);
+        q.push(nxt);
+      }
     }
   }
   nodes.forEach(n => { if (!depth.has(n.id)) depth.set(n.id, 0); });

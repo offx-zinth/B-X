@@ -330,10 +330,11 @@ _META_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:" + "|".join(re.escape(p) for p 
 
 
 def _sanitize(text: str) -> str:
-    """Remove echoed rules and internal deliberation from the final answer."""
+    """Remove echoed rules, <think> reasoning tags, and internal deliberation from the final answer."""
     if not text:
         return ""
-    cleaned = _META_RE.sub("", text)
+    cleaned = re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = _META_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned or text.strip()
 

@@ -5,26 +5,30 @@
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --bx-slate: #1E293B;
+  --bx-grey: #475569;
+  --bx-teal: #0D9488;
+  --bx-surface: #F8F7F4;
 }
 
 html { scroll-behavior: smooth; }
-body { background: #FAFAF9; color: #1C1917; -webkit-font-smoothing: antialiased; }
+body { background: #F8F7F4; color: #1E293B; -webkit-font-smoothing: antialiased; }
 
-::selection { background: #D1FAE5; color: #065F46; }
+::selection { background: #CCFBF1; color: #115E59; }
 
 /* faint paper grain */
 .grain::before {
-  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 50; opacity: 0.035;
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 50; opacity: 0.025;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
 }
 
 .tnum { font-variant-numeric: tabular-nums; }
 .balance { text-wrap: balance; }
 
-:focus-visible { outline: 2px solid #059669; outline-offset: 2px; border-radius: 4px; }
+:focus-visible { outline: 2px solid #0D9488; outline-offset: 2px; border-radius: 4px; }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: #D6D3D1; border-radius: 8px; border: 2px solid #FAFAF9; }
+::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 8px; border: 2px solid #F8F7F4; }
 ::-webkit-scrollbar-track { background: transparent; }
 
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
@@ -41,8 +45,8 @@ body { background: #FAFAF9; color: #1C1917; -webkit-font-smoothing: antialiased;
 .btn:active { transform: scale(0.98); }
 .card-hover { transition: border-color 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out), transform 0.18s var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
-  .card-hover:hover { border-color: #A7F3D0; box-shadow: 0 8px 24px -12px rgba(4, 120, 87, 0.25); transform: translateY(-1px); }
+  .card-hover:hover { border-color: #99F6E4; box-shadow: 0 8px 24px -12px rgba(13, 148, 136, 0.28); transform: translateY(-1px); }
 }
 
 /* dotted canvas for the graph */
-.dotgrid { background-image: radial-gradient(#D6D3D1 1px, transparent 1px); background-size: 22px 22px; }
+.dotgrid { background-image: radial-gradient(#CBD5E1 1px, transparent 1px); background-size: 22px 22px; }

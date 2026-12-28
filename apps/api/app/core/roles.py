@@ -22,6 +22,9 @@ POLICY: dict[str, str] = {
     "report.write": "Analyst",
     "admin.write": "Admin",
     "owner.write": "Owner",
+    "workflow.write": "Analyst",
+    "workflow.approve": "Admin",
+    "workflow.execute": "Admin",
 }
 
 
