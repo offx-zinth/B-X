@@ -42,8 +42,18 @@ def _fn_clamp(x, lo, hi):
 SAFE_FNS = {"SUM":_fn_sum,"AVG":_fn_avg,"MIN":_fn_min,"MAX":_fn_max,"IF":_fn_if,"ABS":_fn_abs,"ROUND":_fn_round,"COUNT":_fn_count,"RATE":_fn_rate,"DELTA":_fn_delta,"CLAMP":_fn_clamp}
 
 class Parser:
-    def __init__(self, tokens, resolver):
+    def __init__(self, tokens, resolver, warnings: list[str] | None = None, max_depth: int = 64):
         self.t = tokens; self.p = 0; self.resolve = resolver
+        self.warnings = warnings
+        self.depth = 0
+        self.max_depth = max_depth
+    def _enter_depth(self):
+        self.depth += 1
+        if self.depth > self.max_depth:
+            self.depth -= 1
+            raise ValueError(f"expression exceeds max nesting depth ({self.max_depth})")
+    def _leave_depth(self):
+        self.depth = max(0, self.depth - 1)
     def peek(self): return self.t[self.p] if self.p < len(self.t) else None
     def eat(self, v=None):
         cur = self.peek()
@@ -73,11 +83,31 @@ class Parser:
     def mul(self):
         l = self.un()
         while self.peek() in ("*","/"):
-            op=self.eat(); r=self.un(); l = l*r if op=="*" else (l/r if r!=0 else float("inf"))
+            op=self.eat(); r=self.un()
+            if op=="*":
+                l = l*r
+            elif r == 0:
+                l = 0.0
+                if self.warnings is not None:
+                    self.warnings.append("division by zero resolved to 0.0")
+            else:
+                l = l/r
         return l
     def un(self):
-        if self.peek()=="-": self.eat(); return -self.un()
-        if self.peek()=="+": self.eat(); return self.un()
+        if self.peek()=="-":
+            self.eat()
+            self._enter_depth()
+            try:
+                return -self.un()
+            finally:
+                self._leave_depth()
+        if self.peek()=="+":
+            self.eat()
+            self._enter_depth()
+            try:
+                return self.un()
+            finally:
+                self._leave_depth()
         return self.atom()
     def atom(self):
         cur = self.peek()
@@ -88,18 +118,30 @@ class Parser:
             name = self.eat()
             if self.peek()=="(":
                 if name.upper() not in SAFE_FNS: raise ValueError(f"unknown function {name}")
-                self.eat("("); args=[]
-                if self.peek() != ")":
-                    args.append(self.cmp())
-                    while self.peek()==",":
-                        self.eat(","); args.append(self.cmp())
-                self.eat(")")
+                self.eat("(")
+                self._enter_depth()
+                try:
+                    args=[]
+                    if self.peek() != ")":
+                        args.append(self.cmp())
+                        while self.peek()==",":
+                            self.eat(","); args.append(self.cmp())
+                    self.eat(")")
+                finally:
+                    self._leave_depth()
                 return float(SAFE_FNS[name.upper()](*args))
             if "." in name:
                 return float(self.resolve(name))
             raise ValueError(f"bare identifier {name}; use Type.property")
         if cur=="(":
-            self.eat("("); v=self.cmp(); self.eat(")"); return v
+            self.eat("(")
+            self._enter_depth()
+            try:
+                v=self.cmp()
+                self.eat(")")
+            finally:
+                self._leave_depth()
+            return v
         raise ValueError(f"unexpected {cur}")
 
 def tokenize(expr: str) -> list[str]:
@@ -153,9 +195,10 @@ def evaluate_detailed(expr: str, context: dict[str, float]) -> dict:
             return {"value": 0.0, "dependencies": deps, "trace": trace,
                     "errors": ["disallowed characters"], "error": "disallowed characters",
                     "warnings": warnings}
-        value = float(Parser(tokenize(expr), resolve).parse())
-        if math.isinf(value) or math.isnan(value):
-            warnings.append("result is non-finite (division by zero?)")
+        value = float(Parser(tokenize(expr), resolve, warnings=warnings).parse())
+        if not math.isfinite(value):
+            value = 0.0
+            warnings.append("non-finite result sanitized to 0.0")
         trace.append(f"result={value}")
         return {"value": value, "dependencies": deps, "trace": trace,
                 "errors": [], "error": None, "warnings": warnings}
@@ -244,8 +287,17 @@ def validate_units(expr: str, unit_lookup: dict[str, str] | None = None) -> dict
         return {"ok": False, "error": str(e), "families": {}}
 
     class UParser:
-        def __init__(self, tokens):
+        def __init__(self, tokens, max_depth: int = 64):
             self.t = tokens; self.p = 0
+            self.depth = 0
+            self.max_depth = max_depth
+        def _enter_depth(self):
+            self.depth += 1
+            if self.depth > self.max_depth:
+                self.depth -= 1
+                raise ValueError(f"expression exceeds max nesting depth ({self.max_depth})")
+        def _leave_depth(self):
+            self.depth = max(0, self.depth - 1)
         def peek(self): return self.t[self.p] if self.p < len(self.t) else None
         def eat(self, v=None):
             cur = self.peek()
@@ -297,8 +349,20 @@ def validate_units(expr: str, unit_lookup: dict[str, str] | None = None) -> dict
                 # incompatible multiply is allowed (quantity * currency)
             return l
         def un(self):
-            if self.peek() == "-": self.eat(); return self.un()
-            if self.peek() == "+": self.eat(); return self.un()
+            if self.peek() == "-":
+                self.eat()
+                self._enter_depth()
+                try:
+                    return self.un()
+                finally:
+                    self._leave_depth()
+            if self.peek() == "+":
+                self.eat()
+                self._enter_depth()
+                try:
+                    return self.un()
+                finally:
+                    self._leave_depth()
             return self.atom()
         def atom(self):
             cur = self.peek()
@@ -309,12 +373,17 @@ def validate_units(expr: str, unit_lookup: dict[str, str] | None = None) -> dict
                 name = self.eat()
                 if self.peek() == "(":
                     fname = name.upper()
-                    self.eat("("); argfams = []
-                    if self.peek() != ")":
-                        argfams.append(self.cmp())
-                        while self.peek() == ",":
-                            self.eat(","); argfams.append(self.cmp())
-                    self.eat(")")
+                    self.eat("(")
+                    self._enter_depth()
+                    try:
+                        argfams = []
+                        if self.peek() != ")":
+                            argfams.append(self.cmp())
+                            while self.peek() == ",":
+                                self.eat(","); argfams.append(self.cmp())
+                        self.eat(")")
+                    finally:
+                        self._leave_depth()
                     if fname in ("MIN", "MAX", "SUM", "AVG"):
                         base = next((f for f in argfams if f != "unknown"), "unknown")
                         for f in argfams:
@@ -336,7 +405,14 @@ def validate_units(expr: str, unit_lookup: dict[str, str] | None = None) -> dict
                     return infer_ref_family(name, unit_lookup)
                 raise ValueError(f"bare identifier {name}; use Type.property")
             if cur == "(":
-                self.eat("("); v = self.cmp(); self.eat(")"); return v
+                self.eat("(")
+                self._enter_depth()
+                try:
+                    v = self.cmp()
+                    self.eat(")")
+                finally:
+                    self._leave_depth()
+                return v
             raise ValueError(f"unexpected {cur}")
 
     try:
@@ -417,7 +493,9 @@ def find_cycles(formulas: list[dict]) -> list[list[str]]:
         if not t:
             continue
         for r in dependencies_of(f.get("expression", "")):
-            base = r[5:] if r.startswith("prev.") else r
+            if r.startswith("prev."):
+                continue
+            base = r
             if base in target_set and base != t:
                 adj.setdefault(base, []).append(t)
             if base == t:

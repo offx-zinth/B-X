@@ -21,7 +21,7 @@ try:
     from prometheus_client import Histogram, Counter as _PCounter, generate_latest, CONTENT_TYPE_LATEST
     _PROM = True
     HTTP_HIST = Histogram("xray_http_duration_seconds", "HTTP latency", ["method", "path", "status"])
-    SIM_HIST = Histogram("xray_simulation_duration_seconds", "Simulation runtime", ["status", "tenant"])
+    SIM_HIST = Histogram("xray_simulation_duration_seconds", "Simulation runtime", ["status"])
     FORMULA_ERR = _PCounter("xray_formula_eval_errors_total", "Formula errors", ["error_type"])
     LLM_HIST = Histogram("xray_llm_tool_latency_seconds", "LLM tool latency", ["tool_name", "provider"])
 except Exception:
@@ -52,7 +52,7 @@ def observe_simulation(duration_s: float, status: str, tenant: str = "") -> None
     METRICS["sim_ms"] += int(duration_s * 1000)
     if _PROM and SIM_HIST is not None:
         try:
-            SIM_HIST.labels(status=status, tenant=(tenant or "unknown")[:32]).observe(duration_s)
+            SIM_HIST.labels(status=status).observe(duration_s)
         except Exception:
             pass
 
@@ -121,6 +121,13 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         log("request", request_id=rid, tenant=tenant, method=request.method,
             path=request.url.path, status=status, duration_ms=round(dur, 1))
         resp.headers["X-Request-ID"] = rid
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        from .config import settings as _cfg
+        if (_cfg.ENV or "").strip().lower() in ("production", "prod"):
+            resp.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
         return resp
 
 

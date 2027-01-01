@@ -165,17 +165,67 @@ def search_semantic(ctx, query: str) -> list[dict]:
 
 
 def live_model(ctx) -> dict:
-    """Resolve the whole live model: node properties + approved formula outputs."""
+    """Resolve the whole live model: node properties + approved formula outputs.
+
+    Approved/active formulas are evaluated in topological order
+    (``sim._order_and_split``) so a dependent formula sees its upstream
+    output instead of a stale/missing value. Simultaneous cycles among flow
+    formulas are solved iteratively via ``sim._solve_cycles`` (``bfl.find_cycles``)
+    before stock formulas — those referencing ``prev.<target>`` — are evaluated
+    with ``prev.`` seeded from the resolved context.
+    """
     from ..core.store import list_all
     nodes = list_all("nodes", ctx)
     out = sim.build_context(nodes)
-    for f in list_all("formulas", ctx):
-        if f.get("status") not in ("approved", "active"):
-            continue
+    approved = [f for f in list_all("formulas", ctx)
+                if f.get("status") in ("approved", "active") and f.get("target")]
+    if not approved:
+        return out
+    try:
+        flow, stock = sim._order_and_split(approved)
+    except Exception:
+        flow, stock = list(approved), []
+    try:
+        cycles = bfl.find_cycles(approved)
+    except Exception:
+        cycles = []
+    cyclic_targets = {t for grp in (cycles or []) for t in grp}
+    cyclic = [f for f in flow if f.get("target") in cyclic_targets]
+    flow_acyclic = [f for f in flow if f.get("target") not in cyclic_targets]
+    for f in flow_acyclic:
         try:
-            out[f["target"]] = bfl.evaluate(f["expression"], out)
+            out[f["target"]] = bfl.evaluate(f.get("expression", ""), out)
         except Exception:
             pass
+    if cyclic:
+        # Copies so the cycle solver's property writes never mutate stored nodes.
+        by_type: dict[str, list[dict]] = {}
+        for n in nodes:
+            copied = {**n, "properties": dict(n.get("properties") or {})}
+            by_type.setdefault(n.get("type", ""), []).append(copied)
+        try:
+            detail = sim._solve_cycles(cyclic, out, by_type)
+            if isinstance(detail, dict):
+                for _target, _d in detail.items():
+                    if isinstance(_d, dict) and "value" in _d:
+                        out[_target] = _d["value"]
+        except Exception:
+            for f in cyclic:
+                try:
+                    out[f["target"]] = bfl.evaluate(f.get("expression", ""), out)
+                except Exception:
+                    pass
+    if stock:
+        stock_ctx = dict(out)
+        for k, v in list(out.items()):
+            stock_ctx[f"prev.{k}"] = v
+        for f in stock:
+            try:
+                val = bfl.evaluate(f.get("expression", ""), stock_ctx)
+            except Exception:
+                continue
+            out[f["target"]] = val
+            stock_ctx[f["target"]] = val
     return out
 
 
@@ -304,13 +354,14 @@ def find_risks(ctx) -> dict:
             continue
         if _is_supplier(s) and _is_stock(t):
             inbound_sup.setdefault(t["id"], []).append(s)
+    single_sup_risks: list[dict] = []
     for tid, sups in inbound_sup.items():
         if len(sups) <= 1:
             tn = by_id[tid]
             st = sups[0].get("type", "Supplier") if sups else "Supplier"
             sim_tgt = _first_live_prop(st, ("capacity", "lead_time_days", "lead_time", "unit_cost"))
             sim_val = 0 if sim_tgt.endswith(".capacity") else round(float(live.get(sim_tgt, 10)) * 2, 2)
-            risks.append({"kind": "single_supplier_per_material", "severity": "HIGH",
+            single_sup_risks.append({"kind": "single_supplier_per_material", "severity": "HIGH",
                           "detail": f"{tn.get('name', tn.get('type'))} ({tn.get('type')}) has {len(sups)} supplier(s) — failure has no fallback",
                           "evidence": {"node_id": tid, "node_name": tn.get("name"), "node_type": tn.get("type"),
                                        "supplier_ids": [s["id"] for s in sups],
@@ -319,6 +370,19 @@ def find_risks(ctx) -> dict:
                                      "target": sim_tgt, "value": sim_val,
                                      "node_id": sups[0]["id"] if sups else tid},
                           "method": "inbound supplier edge count per stock node"})
+    if len(single_sup_risks) > 4:
+        risks.extend(single_sup_risks[:3])
+        rest = single_sup_risks[3:]
+        risks.append({
+            "kind": "single_supplier_per_material",
+            "severity": "HIGH",
+            "detail": f"+{len(rest)} additional stock/product items rely on a single supplier (e.g. {', '.join(r['evidence'].get('node_name','') for r in rest[:3])})",
+            "evidence": {"grouped_count": len(rest), "sample_nodes": [r["evidence"].get("node_name") for r in rest[:5]]},
+            "verify": rest[0]["verify"],
+            "method": "grouped single-supplier exposure",
+        })
+    else:
+        risks.extend(single_sup_risks)
     # 2. Global concentration
     if suppliers and len(suppliers) <= 1:
         st = suppliers[0].get("type", "Supplier")
@@ -331,6 +395,7 @@ def find_risks(ctx) -> dict:
                       "verify": {"target": sim_tgt, "value": sim_val, "node_id": suppliers[0]["id"]},
                       "method": "count of supplier-type nodes"})
     # 3. Inventory cover per stock node (per-node Era-2 days_of_cover / stock_units OR Era-1 available/demand)
+    low_cover_risks: list[dict] = []
     for n in nodes:
         if not _is_stock(n):
             continue
@@ -350,18 +415,40 @@ def find_risks(ctx) -> dict:
                 cover = avail / dem
         if isinstance(cover, (int, float)) and cover < 5:
             sim_tgt = _first_live_prop(n.get("type", "Inventory"), ("stock_units", "available"))
-            risks.append({"kind": "low_inventory_cover", "severity": "MEDIUM" if cover >= 2 else "HIGH",
-                          "detail": f"{n.get('name')} ({n.get('type')}) cover {cover:.1f} days — below 5-day buffer",
-                          "evidence": {"node_id": n["id"], "node_name": n.get("name"), "days_of_cover": round(float(cover), 2)},
-                          "verify": {"target": sim_tgt, "value": 0, "node_id": n["id"]},
-                          "method": "days_of_cover < 5"})
+            cur_stock = float(props.get("stock_units") or props.get("available") or live.get(sim_tgt, 100) or 100)
+            low_cover_risks.append({
+                "kind": "low_inventory_cover",
+                "severity": "MEDIUM" if cover >= 2 else "HIGH",
+                "detail": f"{n.get('name')} ({n.get('type')}) cover {cover:.1f} days — below 5-day buffer",
+                "evidence": {"node_id": n["id"], "node_name": n.get("name"), "days_of_cover": round(float(cover), 2)},
+                "verify": {"target": sim_tgt, "value": round(cur_stock * 1.5, 2), "node_id": n["id"],
+                           "suggestion": f"Simulate replenishing {sim_tgt} +50% to restore buffer"},
+                "method": "days_of_cover < 5",
+            })
+    low_cover_risks.sort(key=lambda r: float(r["evidence"].get("days_of_cover", 99)))
+    if len(low_cover_risks) > 4:
+        risks.extend(low_cover_risks[:3])
+        rest = low_cover_risks[3:]
+        risks.append({
+            "kind": "low_inventory_cover",
+            "severity": "MEDIUM",
+            "detail": f"+{len(rest)} additional SKUs/materials below 5-day inventory buffer",
+            "evidence": {"grouped_count": len(rest), "sample_nodes": [r["evidence"].get("node_name") for r in rest[:5]]},
+            "verify": rest[0]["verify"],
+            "method": "grouped days_of_cover < 5",
+        })
+    else:
+        risks.extend(low_cover_risks)
     # 4. Backlog on any *.backlog metric
     for ref, val in live.items():
         if ref.endswith(".backlog") and isinstance(val, (int, float)) and val > 0:
+            cap_ref = next((k for k in live if k.endswith(".capacity")), ref)
+            cap_val = round(float(live.get(cap_ref, val)) * 1.25, 2) if cap_ref != ref else 0
             risks.append({"kind": "backlog", "severity": "MEDIUM",
-                          "detail": f"Backlog {val:.0f} units on {ref}",
+                          "detail": f"Unfulfilled backlog of {val:,.0f} units on {ref.split('.')[0]}",
                           "evidence": {"ref": ref, "value": val},
-                          "verify": {"target": ref, "value": 0},
+                          "verify": {"target": cap_ref, "value": cap_val,
+                                     "suggestion": f"Simulate raising {cap_ref} to {cap_val} to clear backlog"},
                           "method": "live *.backlog > 0"})
     # 5. Binding capacity: any *.capacity <= corresponding demand/quantity
     demands = [v for k, v in live.items() if (k.endswith(".quantity") or k.endswith(".demand")) and isinstance(v, (int, float))]
@@ -369,10 +456,12 @@ def find_risks(ctx) -> dict:
     for ref, val in live.items():
         if ref.endswith(".capacity") and isinstance(val, (int, float)) and isinstance(max_dem, (int, float)):
             if val <= max_dem:
+                lifted = round(max(val, max_dem) * 1.25, 2)
                 risks.append({"kind": "capacity_constrained", "severity": "HIGH",
-                              "detail": f"{ref}={val:.0f} at or below demand {max_dem:.0f} — orders cannot all be fulfilled",
+                              "detail": f"{ref.split('.')[0]} capacity ({val:,.0f}) is at or below demand ({max_dem:,.0f}) — orders cannot all be fulfilled",
                               "evidence": {"ref": ref, "capacity": val, "demand": max_dem},
-                              "verify": {"target": ref, "value": 0},
+                              "verify": {"target": ref, "value": lifted,
+                                         "suggestion": f"Simulate lifting {ref} to {lifted} (+25% above demand)"},
                               "method": "capacity <= max demand"})
                 break
     # 6. High utilization (both Era-1 utilization and Era-2 utilization_pct)
@@ -404,7 +493,7 @@ def find_risks(ctx) -> dict:
                 stale_ids.append(n["id"])
         if stale_ids:
             risks.append({"kind": "stale_data", "severity": "LOW",
-                          "detail": f"{len(stale_ids)} node(s) with missing or >30d-old observations — confidence discounted",
+                          "detail": f"{len(stale_ids)} record(s) have not synced in over 30 days",
                           "evidence": {"node_ids": stale_ids[:10], "count": len(stale_ids)},
                           "method": "last_observed age > 30d"})
     except Exception:
@@ -416,19 +505,38 @@ def find_risks(ctx) -> dict:
     disc = [n for n in nodes if n["id"] not in linked]
     if disc:
         risks.append({"kind": "disconnected", "severity": "LOW",
-                      "detail": f"{len(disc)} node(s) with no edges — excluded from propagation",
+                      "detail": f"{len(disc)} unlinked record(s) are not connected to downstream operations",
                       "evidence": {"node_ids": [n["id"] for n in disc[:10]],
                                    "node_names": [f"{n.get('name')} ({n.get('type')})" for n in disc[:10]],
                                    "count": len(disc)},
                       "method": "zero-edge nodes"})
-    # 9. Overdue receivables
-    for ref, val in live.items():
-        if ("overdue" in ref.lower() or "outstanding" in ref.lower()) and isinstance(val, (int, float)) and val > 0:
-            risks.append({"kind": "overdue", "severity": "MEDIUM",
-                          "detail": f"{ref}={val:.0f} outstanding",
-                          "evidence": {"ref": ref, "value": val},
-                          "method": "overdue/outstanding > 0"})
-            break
+    # 9. Overdue receivables (via canonical ledger — never confuse aging_days with dollars)
+    try:
+        from . import ledger as ledger_svc
+        led = ledger_svc.compute_ledger(nodes, edges)
+        overdue_ar = float(led["kpis"].get("overdue_ar") or 0.0)
+        unpaid_ar = float(led["kpis"].get("unpaid_ar") or 0.0)
+        if overdue_ar > 0:
+            by_cust = led["unpaid_ar"].get("by_customer") or []
+            top_overdue = next((c for c in by_cust if float(c.get("overdue") or 0) > 0), by_cust[0] if by_cust else None)
+            cur = led.get("currency", "USD")
+            risks.append({
+                "kind": "overdue",
+                "severity": "MEDIUM",
+                "detail": (
+                    f"Overdue receivables of ${overdue_ar:,.2f} {cur} "
+                    f"(${unpaid_ar:,.2f} total unpaid AR) require collection follow-up"
+                ),
+                "evidence": {
+                    "overdue_ar": overdue_ar,
+                    "unpaid_ar": unpaid_ar,
+                    "currency": cur,
+                    "top_customer": top_overdue.get("customer_name") if top_overdue else None,
+                },
+                "method": "canonical ledger unpaid_ar.overdue",
+            })
+    except Exception:
+        pass
     if not risks:
         risks.append({"kind": "none_detected", "severity": "LOW",
                       "detail": "No structural risks detected by current heuristics",
@@ -579,16 +687,37 @@ def find_bottlenecks(ctx) -> dict:
     formulas = list_all("formulas", ctx)
     approved = [f for f in formulas if f.get("status") in ("approved", "active")]
     by_id = {n["id"]: n for n in nodes}
+    # Precompute adjacency lists once (O(V+E)) instead of scanning all edges inside every node BFS.
+    from collections import deque
+    out_adj: dict[str, list[str]] = {}
+    in_adj: dict[str, list[str]] = {}
     fanout: dict[str, int] = {}
     for e in edges:
-        fanout[e["source_node"]] = fanout.get(e["source_node"], 0) + 1
-    # Downstream closure per node (BFS; graphs are small per tenant).
+        s, t = e.get("source_node"), e.get("target_node")
+        if s and t:
+            out_adj.setdefault(s, []).append(t)
+            in_adj.setdefault(t, []).append(s)
+            fanout[s] = fanout.get(s, 0) + 1
+
+    def _reach_count(start: str, adj: dict[str, list[str]], max_depth: int = 5) -> int:
+        seen = {start}
+        q = deque([(start, 0)])
+        while q:
+            cur, d = q.popleft()
+            if d >= max_depth:
+                continue
+            for nxt in adj.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append((nxt, d + 1))
+        return len(seen) - 1
+
     scored = []
     for n in nodes:
         nid = n["id"]
         fo = fanout.get(nid, 0)
-        imp = comp.full_impact(nid, edges)
-        down = imp.get("affected_count", 0)
+        down = _reach_count(nid, out_adj)
+        up = _reach_count(nid, in_adj)
         props = n.get("properties") or {}
         util = None
         try:
@@ -597,30 +726,29 @@ def find_bottlenecks(ctx) -> dict:
                 util = float(raw_u)
         except Exception:
             util = None
-        # Binding: does an approved formula take MIN() over this node's output?
         binding = any(n.get("type", "") in (f.get("dependencies") or []) or
                       any(n.get("type", "") in d for d in (f.get("dependencies") or []))
                       for f in approved)
         score = fo * 2.0 + down * 0.5 + (3.0 if binding else 0.0) + ((util - 70) / 10.0 if isinstance(util, (int, float)) and util > 70 else 0.0)
         reasons = []
         if fo:
-            reasons.append(f"fan-out {fo}")
+            reasons.append(f"{fo} direct {'dependency' if fo == 1 else 'dependencies'}")
         if down:
-            reasons.append(f"{down} downstream")
+            reasons.append(f"impacts {down} downstream {'area' if down == 1 else 'areas'}")
         if binding:
-            reasons.append("binding MIN() input")
+            reasons.append("limits throughput capacity")
         if isinstance(util, (int, float)) and util > 85:
-            reasons.append(f"util {util:.0f}%")
+            reasons.append(f"{util:.0f}% utilization")
         scored.append({"node": n, "fanout": fo, "downstream": down,
-                       "upstream": imp.get("upstream_count", 0),
+                       "upstream": up,
                        "score": round(score, 2),
-                       "reason": "; ".join(reasons) or "low connectivity",
+                       "reason": " · ".join(reasons) or "low operational dependency",
                        "evidence": {"fanout": fo, "affected_count": down,
                                     "binding_formula": binding,
                                     "utilization": util}})
     scored.sort(key=lambda r: (r["score"], r["fanout"], r["downstream"]), reverse=True)
     return {"bottlenecks": scored[:5],
-            "method": "score = 2×fanout + 0.5×downstream + 3 if MIN()-binding + utilization headroom"}
+            "method": "Ranked by direct operational dependencies, downstream reach, capacity constraints, and utilization"}
 
 def optimize(ctx, goal: str, max_cost_pct: float = 5.0) -> dict:
     """Rank interventions by ACTUAL simulated benefit, not invented percentages.
@@ -774,13 +902,18 @@ def forecast(ctx, model: str = "moving_average", target: str = "",
     no warehouse of history) still get a usable baseline forecast.
     """
     from . import forecast as fc
+    from . import metrics_ts as mts
     hist: list[float] = []
     if series:
         hist = [float(v) for v in series if isinstance(v, (int, float))]
     elif target:
-        live = live_model(ctx)
-        if target in live and isinstance(live[target], (int, float)):
-            hist = [float(live[target])] * 7
+        obs_hist = mts.metric_history(ctx, target)
+        if len(obs_hist) >= 2:
+            hist = obs_hist
+        else:
+            live = live_model(ctx)
+            if target in live and isinstance(live[target], (int, float)):
+                hist = [float(live[target])] * 7
     out = fc.run(model or "moving_average", hist, int(horizon or 30), target or "")
     return {**out, "note": "Forecast is an input to simulation, not a simulation result. Run it through run_simulation to evaluate impact."}
 
@@ -876,7 +1009,7 @@ def generate_report(ctx) -> dict:
             val = _concrete(tgt, 1.2)
             if val is None:
                 continue
-            rec_details.append({"action": f"Raise {ntype}.available buffer to {val:g}",
+            rec_details.append({"action": f"Raise {ntype} stock buffer to {val:g} units",
                                 "why": r.get("detail", ""),
                                 "severity": r.get("severity"),
                                 "evidence": ev,
@@ -904,7 +1037,7 @@ def generate_report(ctx) -> dict:
             val = _concrete(tgt, 1.1)
             if val is None:
                 continue
-            rec_details.append({"action": f"Add parallel capacity on {ntype} ({tgt} → {val:g})",
+            rec_details.append({"action": f"Add parallel capacity on {ntype} (target {val:g})",
                                 "why": r.get("detail", ""),
                                 "severity": r.get("severity"),
                                 "evidence": ev,
@@ -945,8 +1078,8 @@ def generate_report(ctx) -> dict:
                     except Exception:
                         moves_output = True
                     if moves_output:
-                        rec_details.append({"action": f"Relieve {nd.get('name', ntype)} ({ntype}) via {tgt} → {val:g}",
-                                            "why": f"Highest bottleneck score {top.get('score')} with {top.get('downstream')} downstream nodes",
+                        rec_details.append({"action": f"Expand capacity on {nd.get('name', ntype)} to {val:g}",
+                                            "why": f"Top operational constraint impacting {top.get('downstream')} downstream areas",
                                             "severity": "MEDIUM",
                                             "evidence": top.get("evidence", {}),
                                             "simulation": {"target": tgt, "value": val},
@@ -954,10 +1087,9 @@ def generate_report(ctx) -> dict:
                         seen_targets.add(tgt)
     rec_strings = [f"{d['action']} — {d['why']}" for d in rec_details]
     if not rec_strings and nodes:
-        rec_strings = ["No structural actions required — re-run scan after next ingestion"]
-    return {"executive_summary": f"Operational graph holds {len(nodes)} nodes and {len(edges)} edges with "
-                                 f"{len(approved)} active formulas ({len(pending)} pending). "
-                                 f"Risk {operational_risk} (score {op_score}/100), bottleneck {bottleneck_risk}.",
+        rec_strings = ["No immediate operational interventions required — monitor after next sync"]
+    return {"executive_summary": f"Tracking {len(nodes)} business entities and {len(edges)} operational links across connected systems. "
+                                 f"Operational risk is {operational_risk} ({op_score}/100); supply & capacity constraint risk is {bottleneck_risk}.",
             "business_health": health,
             "operational_risk": operational_risk, "operational_risk_score": op_score,
             "bottleneck_risk": bottleneck_risk, "bottleneck_score": bn_score,
@@ -973,5 +1105,5 @@ def generate_report(ctx) -> dict:
             "recommended_actions": rec_details,
             "model_confidence": conf["score"],
             "confidence_breakdown": conf,
-            "methodology": "Deterministic: risks scored HIGH×25/MEDIUM×10/LOW×3; bottlenecks scored 2×fanout+0.5×downstream+binding+utilization; every recommendation cites evidence + simulation target.",
+            "methodology": "Deterministic assessment weighted by risk severity, downstream operational impact, capacity constraints, and live utilization.",
             "generated_at": datetime.now(timezone.utc).isoformat()}

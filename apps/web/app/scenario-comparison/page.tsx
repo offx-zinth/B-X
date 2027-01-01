@@ -2,7 +2,8 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { apiFetch, formatDate, formatNum } from "../../lib/api";
+import { apiFetch, formatDate } from "../../lib/api";
+import { formatMetricValue, formatMoney, metricLabel } from "../../lib/executive";
 import { useAuth } from "../../lib/auth";
 import { Badge, Card, EmptyState, ErrorNote, PageHeader, SectionTitle, Skeleton } from "../../components/ui";
 
@@ -64,7 +65,7 @@ export default function ScenarioComparisonPage() {
 
   const chartData = useMemo(() => {
     return metricKeys.slice(0, 8).map(metric => {
-      const row: Record<string, any> = { metric: metric.replace(".", " · ") };
+      const row: Record<string, any> = { metric: metricLabel(metric) };
       chosen.forEach((r, idx) => {
         const d = (r.results?.deltas || r.results?.comparison?.metrics || {})[metric];
         row[`run_${idx}`] = d?.percentage_change != null ? Number(Number(d.percentage_change).toFixed(1)) : 0;
@@ -110,6 +111,8 @@ export default function ScenarioComparisonPage() {
               {runs.slice(0, 12).map(r => {
                 const active = selected.includes(r.id);
                 const idx = selected.indexOf(r.id);
+                const rfi = r.financial_impact;
+                const revHit = rfi?.revenue_impact_usd;
                 return (
                   <button
                     key={r.id}
@@ -127,8 +130,11 @@ export default function ScenarioComparisonPage() {
                         <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: SERIES_COLORS[idx % SERIES_COLORS.length] }} />
                       )}
                     </div>
-                    <p className="tnum mt-1 font-mono text-[10.5px]">
-                      v{r.base_graph_version ?? 0} · {r.duration_days ?? 14}d · {r.delta_fields ?? 0}Δ · {formatDate(r.created_at)}
+                    <p className="tnum mt-1 flex items-center justify-between gap-2 text-[11px]">
+                      <span className={Number(revHit || 0) < 0 ? "font-mono font-semibold text-red-600" : Number(revHit || 0) > 0 ? "font-mono font-semibold text-[#0F766E]" : ""}>
+                        {revHit != null && revHit !== 0 ? formatMoney(revHit, { signed: true }) : `${r.delta_fields ?? 0} impacts`}
+                      </span>
+                      <span className="truncate">{rfi?.horizon_label || `${r.duration_days ?? 14}d · ${formatDate(r.created_at)}`}</span>
                     </p>
                   </button>
                 );
@@ -151,7 +157,7 @@ export default function ScenarioComparisonPage() {
                       <Bar
                         key={r.id}
                         dataKey={`run_${idx}`}
-                        name={`${r.scenario_name || "Run"} (v${r.base_graph_version ?? 0})`}
+                        name={r.scenario_name || `Scenario ${idx + 1}`}
                         fill={SERIES_COLORS[idx % SERIES_COLORS.length]}
                         radius={[4, 4, 0, 0]}
                       />
@@ -193,15 +199,15 @@ export default function ScenarioComparisonPage() {
                           .find(v => v !== undefined);
                         return (
                           <tr key={metric} className="hover:bg-[#F8F7F4]">
-                            <td className="px-5 py-2.5 font-semibold text-[#0F766E]">{metric}</td>
-                            <td className="px-3 py-2.5 text-right text-[#475569]">{formatNum(baseVal)}</td>
+                            <td className="px-5 py-2.5 font-sans font-semibold text-[#1E293B]">{metricLabel(metric)}</td>
+                            <td className="px-3 py-2.5 text-right text-[#475569]">{formatMetricValue(metric, baseVal)}</td>
                             {chosen.map(r => {
                               const d = (r.results?.deltas || r.results?.comparison?.metrics || {})[metric];
                               if (!d) return <td key={r.id} className="px-4 py-2.5 text-right text-slate-400">—</td>;
                               const pct = Number(d.percentage_change ?? 0);
                               return (
                                 <td key={r.id} className="whitespace-nowrap px-4 py-2.5 text-right">
-                                  <span className="mr-2 font-semibold text-[#1E293B]">{formatNum(d.after)}</span>
+                                  <span className="mr-2 font-semibold text-[#1E293B]">{formatMetricValue(metric, d.after)}</span>
                                   <Badge tone={pct < 0 ? "bad" : pct > 0 ? "good" : "neutral"}>
                                     {pct > 0 ? "+" : ""}{pct.toFixed(1)}%
                                   </Badge>

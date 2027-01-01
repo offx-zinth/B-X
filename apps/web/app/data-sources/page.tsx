@@ -1,5 +1,5 @@
-import DataHome from "../page";
+import IntegrationsHub from "../../components/IntegrationsHub";
 
 export default function DataSourcesPage() {
-  return <DataHome />;
+  return <IntegrationsHub />;
 }

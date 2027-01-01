@@ -32,10 +32,12 @@ def validate(filename: str, raw: bytes, allow_large: bool = False) -> None:
 def scan_malware(raw: bytes) -> str:
     """ClamAV quarantine check. Empty string = clean/not configured.
 
-    CLAMAV_HOST unset -> fail open (dev/test). Set to 'clamav:3310' in
-    production so infected uploads never reach the parser.
+    CLAMAV_HOST unset -> skipped (dev/test).
+    When CLAMAV_HOST IS configured:
+    - In production (`ENV=production|prod`), fail CLOSED if ClamAV is unreachable.
+    - In development, log and fail open so local laptops don't require ClamAV.
     """
-    host = os.environ.get("CLAMAV_HOST", "")
+    host = os.environ.get("CLAMAV_HOST", "").strip()
     if not host or not raw:
         return ""
     try:
@@ -50,8 +52,11 @@ def scan_malware(raw: bytes) -> str:
             s.sendall((0).to_bytes(4, "big"))
             resp = s.recv(2048).decode(errors="replace").strip("\x00\n")
         return "" if "OK" in resp else resp
-    except Exception:
-        return ""  # scanner unreachable: availability over fail-closed for reads
+    except Exception as exc:
+        from ..core.config import settings
+        if settings.ENV.strip().lower() in {"production", "prod"}:
+            return f"malware scanner unreachable in production ({type(exc).__name__})"
+        return ""
 
 
 def extract_text_with_ocr(raw: bytes) -> str:
@@ -86,7 +91,10 @@ def extract_text_with_ocr(raw: bytes) -> str:
     return ""
 
 
-def parse_csv(raw: bytes, sample_n: int = 200) -> tuple[list[str], list[dict]]:
+DEFAULT_MAX_ROWS = 5000
+
+
+def parse_csv(raw: bytes, sample_n: int = DEFAULT_MAX_ROWS) -> tuple[list[str], list[dict]]:
     """Streaming, memory-bounded: only the first sample_n rows materialize."""
     text = raw.decode("utf-8-sig", errors="replace")
     rdr = csv.DictReader(io.StringIO(text))
@@ -108,7 +116,7 @@ def csv_row_count(raw: bytes) -> int:
         return 0
 
 
-def parse_json(raw: bytes, sample_n: int = 200) -> tuple[list[str], list[dict]]:
+def parse_json(raw: bytes, sample_n: int = DEFAULT_MAX_ROWS) -> tuple[list[str], list[dict]]:
     try:
         import ijson  # streaming multi-GB JSON when available
         cols: set[str] = set()
@@ -132,7 +140,7 @@ def parse_json(raw: bytes, sample_n: int = 200) -> tuple[list[str], list[dict]]:
     return cols, rows
 
 
-def parse_xlsx(raw: bytes, sample_n: int = 200) -> tuple[list[str], list[dict]]:
+def parse_xlsx(raw: bytes, sample_n: int = DEFAULT_MAX_ROWS) -> tuple[list[str], list[dict]]:
     try:
         import python_calamine as calamine  # 10x faster than openpyxl when present
         sheets = calamine.load_workbook(io.BytesIO(raw))
@@ -224,7 +232,7 @@ def parse_docx(raw: bytes) -> tuple[list[str], list[dict]]:
     return ["text"], rows[:200]
 
 
-def parse(filename: str, raw: bytes, allow_large: bool = False, sample_n: int = 200):
+def parse(filename: str, raw: bytes, allow_large: bool = False, sample_n: int = DEFAULT_MAX_ROWS):
     validate(filename, raw, allow_large=allow_large)
     fn = filename.lower()
     if fn.endswith(".csv"):

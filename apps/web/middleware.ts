@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-// Enterprise auth gate: B-X Nexus is private operating software — not a public website.
-// Unauthenticated requests go straight to /login (no broken public navbar or empty views).
+// Enterprise auth gate: `/` is the public marketing & sandbox landing page; app views remain private.
+// Only HttpOnly JWT cookies (`access_token` or `refresh_token`) or Bearer headers satisfy the gate.
 const PROTECTED = [
   "/dashboard",
   "/analytics",
@@ -18,20 +18,45 @@ const PROTECTED = [
   "/workflows",
   "/approvals",
   "/data-sources",
+  "/onboarding",
   "/settings",
   "/data",
 ];
 
+function isValidUnexpiredJwt(raw?: string): boolean {
+  if (!raw) return false;
+  const parts = raw.split(".");
+  if (parts.length !== 3) return false;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
+    if (!payload || typeof payload !== "object" || !payload.sub || !payload.tenant_id) return false;
+    if (typeof payload.exp === "number" && payload.exp * 1000 < Date.now() - 5000) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  const cookie = req.cookies.get("access_token") || req.cookies.get("xray_session");
+  const access = req.cookies.get("access_token")?.value;
+  const refresh = req.cookies.get("refresh_token")?.value;
   const header = req.headers.get("authorization") || "";
-  const hasAuth = Boolean(cookie || header.startsWith("Bearer "));
+  const hasAuth = Boolean(
+    isValidUnexpiredJwt(access) ||
+    isValidUnexpiredJwt(refresh) ||
+    (header.startsWith("Bearer ") && isValidUnexpiredJwt(header.slice(7).trim()))
+  );
 
   if (pathname === "/") {
-    const url = req.nextUrl.clone();
-    url.pathname = hasAuth ? "/dashboard" : "/login";
-    return NextResponse.redirect(url);
+    if (hasAuth) {
+      const url = req.nextUrl.clone();
+      url.pathname = "/dashboard";
+      return NextResponse.redirect(url);
+    }
+    return NextResponse.next();
   }
 
   if (!PROTECTED.some(p => pathname === p || pathname.startsWith(p + "/"))) {
@@ -64,6 +89,7 @@ export const config = {
     "/workflows/:path*",
     "/approvals/:path*",
     "/data-sources/:path*",
+    "/onboarding/:path*",
     "/settings/:path*",
     "/data/:path*",
   ],

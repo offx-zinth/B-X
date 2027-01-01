@@ -1,38 +1,46 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { API } from "./api";
+import { API, emitShellRefresh } from "./api";
 import { clearQueryCache } from "./query";
 
 export type Session = {
-  token: string;
   tenant_id: string;
   email: string;
   role: string;
   org?: string;
+  mfa_enabled?: boolean;
+  email_verified?: boolean;
 };
 
 type AuthCtx = {
   session: Session | null;
   loading: boolean;
   error: string;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string, totpCode?: string) => Promise<void>;
   signup: (org: string, email: string, password: string) => Promise<void>;
+  switchOrg: (tenantId: string) => Promise<void>;
   logout: () => void;
   refresh: () => Promise<void>;
 };
 
 const Ctx = createContext<AuthCtx | null>(null);
-const KEY = "xray_session";
+const META_KEY = "bx_session_meta";
 
-function readStored(): Session | null {
+function readMeta(): Session | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = localStorage.getItem(KEY) || localStorage.getItem("xray_token");
+    // Scrub any legacy localStorage JWT artifacts left from pre-hardening sessions.
+    localStorage.removeItem("xray_session");
+    localStorage.removeItem("xray_token");
+    const raw = sessionStorage.getItem(META_KEY);
     if (!raw) return null;
-    if (raw.startsWith("eyJ")) return { token: raw, tenant_id: "", email: "", role: "Viewer" };
-    return JSON.parse(raw);
-  } catch { return null; }
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.tenant_id && parsed.email) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -44,52 +52,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const persist = (s: Session | null) => {
     setSession(s);
     if (typeof window !== "undefined") {
-      if (s) {
-        localStorage.setItem(KEY, JSON.stringify(s));
-        localStorage.setItem("xray_token", s.token);
-        // Non-HttpOnly companion cookie: lets edge middleware see the session
-        // before render. Real authority stays the HttpOnly access_token.
-        document.cookie = "xray_session=1; path=/; SameSite=Lax; Max-Age=604800";
-      } else {
-        localStorage.removeItem(KEY);
+      try {
+        localStorage.removeItem("xray_session");
         localStorage.removeItem("xray_token");
         document.cookie = "xray_session=; path=/; Max-Age=0";
-        clearQueryCache();
-      }
+        if (s) {
+          sessionStorage.setItem(META_KEY, JSON.stringify(s));
+        } else {
+          sessionStorage.removeItem(META_KEY);
+          clearQueryCache();
+        }
+      } catch {}
     }
   };
 
   const refresh = useCallback(async () => {
-    const s = readStored();
-    if (!s?.token) {
-      // No localStorage session: maybe a valid HttpOnly cookie session exists.
-      try {
-        const me = await fetch(`${API}/auth/me`, { credentials: "include" }).then(async r => {
-          if (!r.ok) throw new Error("no cookie session");
-          return r.json();
-        });
-        persist({ token: "", tenant_id: me.tenant_id, email: me.email, role: me.role });
-      } catch {
-        persist(null);
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
+    const cached = readMeta();
+    if (cached) setSession(cached);
     try {
-      const me = await fetch(`${API}/auth/me`, {
-        credentials: "include",
-        headers: { Authorization: `Bearer ${s.token}` },
-      }).then(async r => {
-        if (r.status === 401) throw new Error("session expired");
-        if (!r.ok) throw new Error("session check failed");
-        return r.json();
+      let r = await fetch(`${API}/auth/me`, { credentials: "include" });
+      if (r.status === 401) {
+        const ref = await fetch(`${API}/auth/refresh`, { method: "POST", credentials: "include" });
+        if (ref.ok) {
+          r = await fetch(`${API}/auth/me`, { credentials: "include" });
+        }
+      }
+      if (!r.ok) throw new Error("no active cookie session");
+      const me = await r.json();
+      const tenant = await fetch(`${API}/auth/tenant`, { credentials: "include" })
+        .then(t => (t.ok ? t.json() : null))
+        .catch(() => null);
+      persist({
+        tenant_id: me.tenant_id,
+        email: me.email,
+        role: me.role,
+        org: tenant?.name,
+        mfa_enabled: Boolean(me.mfa_enabled),
+        email_verified: Boolean(me.email_verified),
       });
-      const tenant = await fetch(`${API}/auth/tenant`, {
-        credentials: "include",
-        headers: { Authorization: `Bearer ${s.token}` },
-      }).then(r => (r.ok ? r.json() : null)).catch(() => null);
-      persist({ token: s.token, tenant_id: me.tenant_id, email: me.email, role: me.role, org: tenant?.name });
     } catch {
       persist(null);
     } finally {
@@ -99,19 +99,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => { refresh(); }, [refresh]);
 
-  const login = useCallback(async (email: string, password: string) => {
+  const login = useCallback(async (email: string, password: string, totpCode?: string) => {
     setError("");
+    const payload: Record<string, string> = { email, password };
+    if (totpCode?.trim()) payload.totp_code = totpCode.trim();
     const r = await fetch(`${API}/auth/login`, {
-      method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
-    });
-    if (!r.ok) throw new Error(r.status === 401 ? "Invalid email or password." : await r.text());
-    const j = await r.json();
-    const tenant = await fetch(`${API}/auth/tenant`, {
+      method: "POST",
       credentials: "include",
-      headers: { Authorization: `Bearer ${j.token}` },
-    }).then(x => (x.ok ? x.json() : null)).catch(() => null);
-    persist({ token: j.token, tenant_id: j.tenant_id, email, role: j.role || "Viewer", org: tenant?.name });
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      const txt = await r.text();
+      let detail = txt;
+      try { detail = JSON.parse(txt).detail || txt; } catch {}
+      const err: any = new Error(r.status === 401 ? "Invalid email or password." : detail || "Login failed.");
+      err.status = r.status;
+      err.mfaRequired = String(detail).toLowerCase().includes("mfa") || String(detail).toLowerCase().includes("totp");
+      throw err;
+    }
+    const j = await r.json();
+    const tenant = await fetch(`${API}/auth/tenant`, { credentials: "include" })
+      .then(x => (x.ok ? x.json() : null))
+      .catch(() => null);
+    persist({
+      tenant_id: j.tenant_id,
+      email,
+      role: j.role || "Viewer",
+      org: tenant?.name,
+      mfa_enabled: Boolean(j.mfa_enabled),
+      email_verified: Boolean(j.email_verified),
+    });
     const nextParam = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("next") : null;
     const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") ? nextParam : "/dashboard";
     router.push(safeNext);
@@ -120,25 +138,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signup = useCallback(async (org: string, email: string, password: string) => {
     setError("");
     const r = await fetch(`${API}/auth/signup`, {
-      method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ org, email, password }),
     });
-    if (!r.ok) throw new Error(r.status === 409 ? "Email already registered. Try logging in." : await r.text());
+    if (!r.ok) {
+      const txt = await r.text();
+      let detail = txt;
+      try { detail = JSON.parse(txt).detail || txt; } catch {}
+      throw new Error(r.status === 409 ? "Email already registered. Try logging in." : detail || "Signup failed.");
+    }
     const j = await r.json();
-    persist({ token: j.token, tenant_id: j.tenant_id, email, role: "Owner", org });
+    persist({ tenant_id: j.tenant_id, email, role: "Owner", org, mfa_enabled: false, email_verified: false });
     const nextParam = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("next") : null;
-    const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") ? nextParam : "/dashboard";
+    const safeNext = nextParam && nextParam.startsWith("/") && !nextParam.startsWith("//") ? nextParam : "/onboarding";
     router.push(safeNext);
   }, [router]);
 
+  const switchOrg = useCallback(async (tenantId: string) => {
+    const r = await fetch(`${API}/auth/switch-org`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tenant_id: tenantId }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    clearQueryCache();
+    await refresh();
+    emitShellRefresh();
+    router.refresh();
+  }, [refresh, router]);
+
   const logout = useCallback(() => {
-    // Revoke server-side cookies too (best effort; local state clears regardless).
     fetch(`${API}/auth/logout`, { method: "POST", credentials: "include" }).catch(() => null);
     persist(null);
     router.push("/login");
   }, [router]);
 
-  const v = useMemo(() => ({ session, loading, error, login, signup, logout, refresh }), [session, loading, error, login, signup, logout, refresh]);
+  const v = useMemo(
+    () => ({ session, loading, error, login, signup, switchOrg, logout, refresh }),
+    [session, loading, error, login, signup, switchOrg, logout, refresh]
+  );
   return <Ctx.Provider value={v}>{children}</Ctx.Provider>;
 }
 
@@ -148,6 +189,6 @@ export function useAuth() {
   return v;
 }
 
-export function authHeaders(session: Session | null): Record<string, string> {
-  return session?.token ? { Authorization: `Bearer ${session.token}` } : {};
+export function authHeaders(_session: Session | null): Record<string, string> {
+  return {};
 }

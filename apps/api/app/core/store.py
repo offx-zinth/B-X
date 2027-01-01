@@ -23,6 +23,17 @@ _RETRY_COOLDOWN = 10.0
 _PG_ERROR = ""
 
 
+def _is_prod() -> bool:
+    try:
+        from .config import settings
+        env = settings.ENV
+    except Exception:
+        env = os.environ.get("ENV", "development")
+    if env is None:
+        env = os.environ.get("ENV", "development")
+    return str(env).strip().lower() in ("production", "prod")
+
+
 def _pg_url() -> str:
     if "DATABASE_URL" in os.environ:
         return os.environ["DATABASE_URL"].strip()
@@ -48,6 +59,10 @@ def _ensure_schema(conn) -> None:
     # Transitional indexed email lookup: avoids full-table scan("users") on login.
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_xray_users_email
         ON xray_store ((lower(data->>'email'))) WHERE collection = 'users'""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_xray_api_keys_hash
+        ON xray_store ((data->>'key_hash')) WHERE collection = 'api_keys'""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_xray_graph_versions_ver
+        ON xray_store (tenant_id, ((data->>'version')::int)) WHERE collection = 'graph_versions'""")
     conn.execute("ALTER TABLE xray_store ENABLE ROW LEVEL SECURITY")
     conn.execute("ALTER TABLE xray_store FORCE ROW LEVEL SECURITY")
     conn.execute("DROP POLICY IF EXISTS tenant_isolation ON xray_store")
@@ -75,6 +90,8 @@ def _connect():
         if _POOL is not None and not getattr(_POOL, "closed", False):
             return _POOL
         if time.time() - _LAST_TRY < _RETRY_COOLDOWN:
+            if _is_prod():
+                raise RuntimeError("Database unavailable")
             return None
         _LAST_TRY = time.time()
         try:
@@ -83,6 +100,8 @@ def _connect():
             url = _pg_url()
             if not url or url.lower() == "memory":
                 _PG_OK = False
+                if _is_prod():
+                    raise RuntimeError("Database unavailable")
                 return None
             sep = "&" if "?" in url else "?"
             probe_url = f"{url}{sep}connect_timeout=2"
@@ -115,6 +134,8 @@ def _connect():
             _PG_ERROR = f"{type(e).__name__}: {e}"
             print(f"[store] postgres unavailable, using in-memory fallback: {_PG_ERROR}", flush=True)
             _PG_OK = False
+            if _is_prod():
+                raise RuntimeError("Database unavailable")
             return None
 
 
@@ -235,7 +256,10 @@ def _scoped_conn(tenant_id: str | None):
 
 
 def backend() -> str:
-    return "postgres" if _connect() is not None else "memory"
+    try:
+        return "postgres" if _connect() is not None else "memory"
+    except RuntimeError:
+        return "unavailable"
 
 
 def _new_id() -> str:
@@ -247,6 +271,8 @@ def insert(coll: str, ctx: dict, obj: dict) -> dict:
     obj["id"] = obj.get("id") or _new_id()
     obj["tenant_id"] = ctx["tenant_id"]
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         MEM[coll][obj["id"]] = obj
     else:
@@ -276,6 +302,8 @@ def insert_many(coll: str, ctx: dict, objs: list[dict]) -> list[dict]:
     if not prepared:
         return []
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         for d in prepared:
             MEM[coll][d["id"]] = d
@@ -288,13 +316,12 @@ def insert_many(coll: str, ctx: dict, objs: list[dict]) -> list[dict]:
             "ON CONFLICT (collection, id) DO UPDATE SET data=EXCLUDED.data, updated_at=now()",
             [(coll, d["id"], d["tenant_id"], pjson.Jsonb(d)) for d in prepared],
         )
-        for d in prepared:
-            try:
-                with c.transaction():
+        try:
+            with c.transaction():
+                for d in prepared:
                     _mirror_upsert_in_txn(c, coll, d)
-            except Exception as e:
-                print(f"[store] normalized mirror skipped for {coll}: "
-                      f"{type(e).__name__}: {e}", flush=True)
+        except Exception as e:
+            print(f"[store] normalized mirror skipped for {coll}: {type(e).__name__}: {e}", flush=True)
     return copy.deepcopy(prepared)
 
 
@@ -339,6 +366,8 @@ def read_mode() -> str:
 
 def get(coll: str, ctx: dict, _id: str) -> dict | None:
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         o = MEM[coll].get(_id)
     else:
@@ -361,6 +390,8 @@ def get(coll: str, ctx: dict, _id: str) -> dict | None:
 
 def list_all(coll: str, ctx: dict) -> list[dict]:
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         return [copy.deepcopy(o) for o in MEM[coll].values() if o.get("tenant_id") == ctx.get("tenant_id")]
     if read_mode() == "normalized":
@@ -384,6 +415,8 @@ def update(coll: str, ctx: dict, _id: str, patch: dict) -> dict | None:
     o.update(patch)
     o["tenant_id"] = ctx["tenant_id"]
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         MEM[coll][_id] = o
     else:
@@ -401,6 +434,8 @@ def delete(coll: str, ctx: dict, _id: str) -> bool:
     if not o:
         return False
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         MEM[coll].pop(_id, None)
     else:
@@ -415,6 +450,8 @@ def delete(coll: str, ctx: dict, _id: str) -> bool:
 def scan(coll: str) -> list[dict]:
     """Cross-tenant read. Auth use only (login resolves tenant from email)."""
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         return [copy.deepcopy(o) for o in MEM[coll].values()]
     with _scoped_conn("all") as c:
@@ -429,6 +466,8 @@ def find_user_by_email(email: str) -> dict | None:
     if not email:
         return None
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         low = email.lower()
         for o in MEM["users"].values():
@@ -453,11 +492,178 @@ def find_user_by_email(email: str) -> dict | None:
     return dict(row[0]) if row else None
 
 
+def find_users_by_email(email: str) -> list[dict]:
+    """Return all user records matching email across tenants (supports multi-org memberships)."""
+    email = (email or "").strip()
+    if not email:
+        return []
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        low = email.lower()
+        return [copy.deepcopy(o) for o in MEM["users"].values() if str(o.get("email", "")).lower() == low]
+    with _scoped_conn("all") as c:
+        assert c is not None
+        rows = c.execute(
+            "SELECT data FROM xray_store WHERE collection='users' AND lower(data->>'email') = lower(%s)",
+            (email,),
+        ).fetchall()
+    return [dict(r[0]) for r in rows]
+
+
+def get_by_id_unscoped(coll: str, _id: str) -> dict | None:
+    """Indexed cross-tenant single-row lookup by primary key (for webhooks / invite tokens)."""
+    if not coll or not _id:
+        return None
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        o = MEM[coll].get(_id)
+        return copy.deepcopy(o) if o else None
+    with _scoped_conn("all") as c:
+        assert c is not None
+        row = c.execute(
+            "SELECT data FROM xray_store WHERE collection=%s AND id=%s LIMIT 1",
+            (coll, _id),
+        ).fetchone()
+    return dict(row[0]) if row else None
+
+
+def find_api_key_by_hash(key_hash: str) -> dict | None:
+    """Indexed lookup for programmatic X-API-Key authentication."""
+    if not key_hash:
+        return None
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        for o in MEM["api_keys"].values():
+            if o.get("key_hash") == key_hash:
+                return copy.deepcopy(o)
+        return None
+    with _scoped_conn("all") as c:
+        assert c is not None
+        row = c.execute(
+            "SELECT data FROM xray_store WHERE collection='api_keys' AND data->>'key_hash' = %s LIMIT 1",
+            (key_hash,),
+        ).fetchone()
+    return dict(row[0]) if row else None
+
+
+def count(coll: str, ctx: dict) -> int:
+    """Fast SQL COUNT(*) per tenant without deserializing JSONB rows."""
+    tid = ctx.get("tenant_id")
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        return sum(1 for o in MEM[coll].values() if o.get("tenant_id") == tid)
+    with _scoped_conn(tid) as c:
+        assert c is not None
+        row = c.execute(
+            "SELECT COUNT(*) FROM xray_store WHERE collection=%s AND tenant_id=%s",
+            (coll, tid),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def query_page(coll: str, ctx: dict, *, limit: int = 100, offset: int = 0, order_desc: bool = True) -> list[dict]:
+    """SQL-paginated collection fetch avoiding full-table materialization."""
+    tid = ctx.get("tenant_id")
+    limit = max(1, min(int(limit or 100), 1000))
+    offset = max(0, int(offset or 0))
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        rows = [copy.deepcopy(o) for o in MEM[coll].values() if o.get("tenant_id") == tid]
+        rows.sort(key=lambda r: str(r.get("created_at") or r.get("timestamp") or r.get("updated_at") or ""), reverse=order_desc)
+        return rows[offset:offset + limit]
+    direction = "DESC" if order_desc else "ASC"
+    with _scoped_conn(tid) as c:
+        assert c is not None
+        rows = c.execute(
+            f"SELECT data FROM xray_store WHERE collection=%s AND tenant_id=%s "
+            f"ORDER BY updated_at {direction}, id {direction} LIMIT %s OFFSET %s",
+            (coll, tid, limit, offset),
+        ).fetchall()
+    return [dict(r[0]) for r in rows]
+
+
+def max_version(ctx: dict) -> int:
+    """Return latest graph version integer via SQL MAX without loading snapshots."""
+    tid = ctx.get("tenant_id")
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        vers = [int(o.get("version") or 0) for o in MEM["graph_versions"].values() if o.get("tenant_id") == tid]
+        return max(vers) if vers else 0
+    with _scoped_conn(tid) as c:
+        assert c is not None
+        row = c.execute(
+            "SELECT COALESCE(MAX((data->>'version')::int), 0) FROM xray_store "
+            "WHERE collection='graph_versions' AND tenant_id=%s",
+            (tid,),
+        ).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def get_version_row(ctx: dict, version: int) -> dict | None:
+    """Fetch a single graph_version snapshot row via SQL filter."""
+    tid = ctx.get("tenant_id")
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        for o in MEM["graph_versions"].values():
+            if o.get("tenant_id") == tid and o.get("version") == version:
+                return copy.deepcopy(o)
+        return None
+    with _scoped_conn(tid) as c:
+        assert c is not None
+        row = c.execute(
+            "SELECT data FROM xray_store WHERE collection='graph_versions' AND tenant_id=%s "
+            "AND (data->>'version')::int = %s LIMIT 1",
+            (tid, int(version)),
+        ).fetchone()
+    return dict(row[0]) if row else None
+
+
+def list_versions_meta(ctx: dict, limit: int = 100) -> list[dict]:
+    """List graph_versions metadata stripping the heavy snapshot JSONB inside Postgres."""
+    tid = ctx.get("tenant_id")
+    limit = max(1, min(int(limit or 100), 500))
+    pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
+    if pool is None:
+        rows = [
+            {k: v for k, v in o.items() if k != "snapshot"}
+            for o in MEM["graph_versions"].values()
+            if o.get("tenant_id") == tid
+        ]
+        rows.sort(key=lambda r: int(r.get("version") or 0))
+        return rows[-limit:]
+    with _scoped_conn(tid) as c:
+        assert c is not None
+        rows = c.execute(
+            "SELECT data - 'snapshot' FROM xray_store WHERE collection='graph_versions' AND tenant_id=%s "
+            "ORDER BY (data->>'version')::int ASC LIMIT %s",
+            (tid, limit),
+        ).fetchall()
+    return [dict(r[0]) for r in rows]
+
+
 def get_user(tenant_id: str, user_id: str) -> dict | None:
     """Tenant-scoped single user fetch (no cross-tenant scan)."""
     if not tenant_id or not user_id:
         return None
     pool = _connect()
+    if pool is None and _is_prod():
+        raise RuntimeError("Database unavailable")
     if pool is None:
         o = MEM["users"].get(user_id)
         if o and o.get("tenant_id") == tenant_id:

@@ -29,19 +29,19 @@ services:
       - neodata:/data
       - ./infra/neo4j/init.cypher:/var/lib/neo4j/import/init.cypher
 
-  # Transaction pooling in front of Postgres (production target topology).
+  # Transaction pooling in front of Postgres using non-superuser xray_app role.
   pgbouncer:
     image: edoburu/pgbouncer:1.22
     environment:
       DATABASES_HOST: postgres
       DATABASES_PORT: 5432
-      DATABASES_USER: xray
-      DATABASES_PASSWORD: xray
+      DATABASES_USER: xray_app
+      DATABASES_PASSWORD: ${XRAY_APP_DB_PASSWORD:-xrayapp}
       DATABASES_DBNAME: xray
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 200
       DEFAULT_POOL_SIZE: 20
-      AUTH_TYPE: trust
+      AUTH_TYPE: scram-sha-256
     ports: ["6432:5432"]
     depends_on:
       postgres:
@@ -88,8 +88,10 @@ services:
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       XRAY_SPOOL_DIR: /tmp/xray-spool
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       JWT_ALG: ${JWT_ALG:-HS256}
-      JWT_ACCESS_MINUTES: 15
+      JWT_ACCESS_MINUTES: 30
       JWT_REFRESH_DAYS: 7
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       NEO4J_URI: bolt://neo4j:7687
@@ -97,15 +99,16 @@ services:
       NEO4J_PASSWORD: xraypass
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       # --- AI provider (never hard-wired in application code) ---
-      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
-      LLM_MODEL: ${LLM_MODEL:-gemma-4-31b-it}
+      LLM_PROVIDER: ${LLM_PROVIDER:-groq}
+      LLM_MODEL: ${LLM_MODEL:-qwen/qwen3.8-27b}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     ports: ["8000:8000"]
     volumes:
-      # Sample CSVs for load-sample/* through the real pipeline.
       - ./samples:/srv/samples:ro
+      - spool_data:/tmp/xray-spool
     depends_on:
       postgres:
         condition: service_healthy
@@ -128,6 +131,9 @@ services:
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       XRAY_SPOOL_DIR: /tmp/xray-spool
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
+    volumes:
+      - spool_data:/tmp/xray-spool
     depends_on:
       postgres:
         condition: service_healthy
@@ -146,3 +152,4 @@ volumes:
   neodata:
   redisdata:
   clamdata:
+  spool_data:

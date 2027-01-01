@@ -3,7 +3,7 @@ optimizations + AI recommendations. Export to JSON (default) and CSV.
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from ..core.tenant import get_ctx
+from ..core.tenant import get_ctx, get_user_record
 from ..core.store import list_all, insert
 from ..core import audit as auditlog
 from ..core import roles as RBAC
@@ -16,11 +16,7 @@ router = APIRouter(prefix="/reports", tags=["reports"])
 
 
 def _user(ctx: dict) -> dict:
-    from ..core.store import get_user
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
+    return get_user_record(ctx)
 
 
 def _canonical_report(rep):

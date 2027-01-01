@@ -6,7 +6,9 @@ import {
   ArrowClockwise,
   Copy,
   DownloadSimple,
+  LinkSimple,
   MagnifyingGlass,
+  PencilSimple,
   Plus,
   Robot,
   SidebarSimple,
@@ -142,9 +144,11 @@ export default function Workspace() {
   const [formulas, setFormulas] = useState<any[]>([]);
   const [sel, setSel] = useState<XNode | null>(null);
   const [impact, setImpact] = useState<any>(null);
+  const [entityLedger, setEntityLedger] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [filter, setFilter] = useState<string>("All");
+  const [sysFilter, setSysFilter] = useState<string>("All");
   const [search, setSearch] = useState("");
   const [includeNeighbors, setIncludeNeighbors] = useState(true);
   const [rightTab, setRightTab] = useState<"inspector" | "copilot">("inspector");
@@ -154,13 +158,22 @@ export default function Workspace() {
   const [editExpr, setEditExpr] = useState("");
   const [copiedId, setCopiedId] = useState(false);
 
-  // Add Object drawer + Delete modal
+  // Add Object + Connect Edge + Inline Property Editor state
   const [addOpen, setAddOpen] = useState(false);
   const [newType, setNewType] = useState("Supplier");
   const [newName, setNewName] = useState("");
   const [newPropKey, setNewPropKey] = useState("capacity");
   const [newPropVal, setNewPropVal] = useState("1000");
   const [savingNode, setSavingNode] = useState(false);
+  const [edgeOpen, setEdgeOpen] = useState(false);
+  const [edgeSrc, setEdgeSrc] = useState("");
+  const [edgeTgt, setEdgeTgt] = useState("");
+  const [edgeType, setEdgeType] = useState("supplies");
+  const [savingEdge, setSavingEdge] = useState(false);
+  const [propEditOpen, setPropEditOpen] = useState(false);
+  const [propKey, setPropKey] = useState("");
+  const [propVal, setPropVal] = useState("");
+  const [savingProp, setSavingProp] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<XNode | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -210,8 +223,16 @@ export default function Workspace() {
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    if (sel?.id) fetchImpact(sel.id);
-    else setImpact(null);
+    if (sel?.id) {
+      fetchImpact(sel.id);
+      apiFetch(`/analytics/ledger/entity/${encodeURIComponent(sel.id)}`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(setEntityLedger)
+        .catch(() => setEntityLedger(null));
+    } else {
+      setImpact(null);
+      setEntityLedger(null);
+    }
   }, [sel?.id, fetchImpact]);
 
   const select = useCallback((n: XNode, shouldCenter = false) => {
@@ -271,6 +292,55 @@ export default function Workspace() {
     }
   }
 
+  async function createEdge(e: React.FormEvent) {
+    e.preventDefault();
+    if (!edgeSrc || !edgeTgt || edgeSrc === edgeTgt) return;
+    setSavingEdge(true);
+    setErr("");
+    try {
+      const r = await apiFetch("/graph/edges", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_node: edgeSrc, target_node: edgeTgt, type: edgeType.trim() || "links_to" }),
+      });
+      if (!r.ok) throw new Error(await r.text());
+      setEdgeOpen(false);
+      emitShellRefresh();
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Could not create relationship");
+    } finally {
+      setSavingEdge(false);
+    }
+  }
+
+  async function saveNodeProperty(e: React.FormEvent) {
+    e.preventDefault();
+    if (!sel || !propKey.trim()) return;
+    setSavingProp(true);
+    setErr("");
+    try {
+      const parsedNum = Number(propVal);
+      const val = propVal.trim() !== "" && Number.isFinite(parsedNum) ? parsedNum : propVal.trim();
+      const nextProps = { ...(sel.properties || {}), [propKey.trim()]: val };
+      const r = await apiFetch(`/graph/nodes/${encodeURIComponent(sel.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ properties: nextProps }),
+      });
+      if (!r.ok) throw new Error(await r.text());
+      setPropEditOpen(false);
+      setPropKey("");
+      setPropVal("");
+      emitShellRefresh();
+      await load();
+    } catch (e: any) {
+      setErr(e?.message || "Failed to update property");
+    } finally {
+      setSavingProp(false);
+    }
+  }
+
   async function confirmDeleteObject() {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -309,6 +379,15 @@ export default function Workspace() {
   }
 
   const types = useMemo(() => ["All", ...Array.from(new Set(nodes.map(n => n.type))).sort()], [nodes]);
+  const systems = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of nodes) {
+      for (const sys of ((n as any).source_systems || [])) {
+        if (sys) s.add(String(sys));
+      }
+    }
+    return ["All", ...Array.from(s).sort()];
+  }, [nodes]);
   const nodeById = useMemo(() => new Map(nodes.map(n => [n.id, n])), [nodes]);
   const ql = search.trim().toLowerCase();
 
@@ -316,14 +395,15 @@ export default function Workspace() {
     () =>
       nodes.filter(n => {
         if (filter !== "All" && n.type !== filter) return false;
+        if (sysFilter !== "All" && !((n as any).source_systems || []).includes(sysFilter)) return false;
         if (!ql) return true;
         return `${n.name} ${n.type} ${((n as any).source_systems || []).join(" ")}`.toLowerCase().includes(ql);
       }),
-    [nodes, filter, ql],
+    [nodes, filter, sysFilter, ql],
   );
 
   const shown = useMemo(() => {
-    if (!includeNeighbors || (filter === "All" && !ql)) return explorerList;
+    if (!includeNeighbors || (filter === "All" && sysFilter === "All" && !ql)) return explorerList;
     const ids = new Set(explorerList.map(n => n.id));
     for (let hop = 0; hop < 4; hop++) {
       const next = new Set(ids);
@@ -334,7 +414,7 @@ export default function Workspace() {
       next.forEach(id => ids.add(id));
     }
     return nodes.filter(n => ids.has(n.id));
-  }, [explorerList, includeNeighbors, filter, ql, edges, nodes]);
+  }, [explorerList, includeNeighbors, filter, sysFilter, ql, edges, nodes]);
 
   const relatedEdges = useMemo(() => {
     if (!sel) return { incoming: [], outgoing: [] };
@@ -362,7 +442,20 @@ export default function Workspace() {
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {can(role, "graph.write") && (
-            <Btn onClick={() => setAddOpen(true)}><Plus size={13} weight="bold" /> Add Object</Btn>
+            <>
+              <Btn onClick={() => setAddOpen(true)}><Plus size={13} weight="bold" /> Add Object</Btn>
+              <Btn
+                variant="ghost"
+                onClick={() => {
+                  setEdgeSrc(sel?.id || nodes[0]?.id || "");
+                  setEdgeTgt(nodes.find(x => x.id !== (sel?.id || nodes[0]?.id))?.id || "");
+                  setEdgeOpen(true);
+                }}
+                disabled={nodes.length < 2}
+              >
+                <LinkSimple size={13} weight="bold" /> Connect
+              </Btn>
+            </>
           )}
           <Btn variant="ghost" onClick={load}><ArrowClockwise size={13} weight="bold" /> Refresh</Btn>
           <Btn variant="ghost" onClick={exportGraph}><DownloadSimple size={13} weight="bold" /> Export</Btn>
@@ -408,6 +501,22 @@ export default function Workspace() {
                 </button>
               ))}
             </div>
+            {systems.length > 1 && (
+              <div className="mt-2 flex flex-wrap gap-1 border-t border-slate-100 pt-2">
+                {systems.map(s => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSysFilter(s)}
+                    className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold transition-colors ${
+                      sysFilter === s ? "bg-[#0F766E] text-white" : "bg-[#F0FDFA] text-[#0F766E] hover:bg-teal-100"
+                    }`}
+                  >
+                    {s === "All" ? "All Apps" : s.replace(/_/g, " ")}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
@@ -583,9 +692,101 @@ export default function Workspace() {
                       </div>
                     </div>
 
-                    {/* Properties table */}
+                    {/* Reconciled Financial & Stock Cover Rollup (Single Source of Truth) */}
+                    {entityLedger?.found && (
+                      entityLedger.booked_revenue > 0 ||
+                      entityLedger.unpaid_ar > 0 ||
+                      entityLedger.cost_contribution > 0 ||
+                      entityLedger.stock_cover
+                    ) && (
+                      <div className="rounded-md border border-teal-200 bg-[#F0FDFA] p-3">
+                        <p className="font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-[#0F766E]">
+                          Reconciled Ledger Rollup
+                        </p>
+                        <div className="mt-2 grid grid-cols-2 gap-2 font-mono text-[11.5px]">
+                          {entityLedger.booked_revenue > 0 && (
+                            <div>
+                              <span className="block text-[9.5px] uppercase text-[#475569]">Booked Revenue</span>
+                              <span className="tnum font-bold text-[#1E293B]">${formatNum(entityLedger.booked_revenue)}</span>
+                            </div>
+                          )}
+                          {entityLedger.unpaid_ar > 0 && (
+                            <div>
+                              <span className="block text-[9.5px] uppercase text-[#475569]">Unpaid AR</span>
+                              <span className="tnum font-bold text-amber-700">${formatNum(entityLedger.unpaid_ar)}</span>
+                            </div>
+                          )}
+                          {entityLedger.cost_contribution > 0 && (
+                            <div>
+                              <span className="block text-[9.5px] uppercase text-[#475569]">Cost Basis</span>
+                              <span className="tnum font-bold text-red-600">${formatNum(entityLedger.cost_contribution)}</span>
+                            </div>
+                          )}
+                          {entityLedger.stock_cover && (
+                            <div>
+                              <span className="block text-[9.5px] uppercase text-[#475569]">Stock Cover</span>
+                              <span className={`tnum font-bold ${
+                                entityLedger.stock_cover.status === "critical" ? "text-red-600" :
+                                entityLedger.stock_cover.status === "low" ? "text-amber-700" : "text-[#0F766E]"
+                              }`}>
+                                {entityLedger.stock_cover.days_of_cover != null
+                                  ? `${entityLedger.stock_cover.days_of_cover}d (${entityLedger.stock_cover.status})`
+                                  : `${formatNum(entityLedger.stock_cover.stock_units, 0)} units`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                        {(entityLedger.open_receivables || []).length > 0 && (
+                          <div className="mt-2 space-y-1 border-t border-teal-200/70 pt-2">
+                            {entityLedger.open_receivables.slice(0, 3).map((ar: any, i: number) => (
+                              <div key={i} className="flex justify-between font-mono text-[10.5px] text-[#475569]">
+                                <span className="truncate">{ar.ref} ({ar.status})</span>
+                                <span className="tnum shrink-0 font-semibold text-amber-700">${formatNum(ar.unpaid_amount)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Properties table + Inline Editor */}
                     <div>
-                      <p className="mb-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Properties</p>
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Properties</p>
+                        {can(role, "graph.write") && (
+                          <button
+                            type="button"
+                            onClick={() => { setPropEditOpen(v => !v); setPropKey(""); setPropVal(""); }}
+                            className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold text-[#0F766E] hover:underline"
+                          >
+                            <PencilSimple size={11} /> {propEditOpen ? "Close" : "+ Edit / Add"}
+                          </button>
+                        )}
+                      </div>
+                      {propEditOpen && (
+                        <form onSubmit={saveNodeProperty} className="mb-2 space-y-1.5 rounded-md border border-teal-200 bg-[#F0FDFA] p-2.5">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <input
+                              value={propKey}
+                              onChange={e => setPropKey(e.target.value)}
+                              placeholder="property key"
+                              required
+                              className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] text-[#1E293B]"
+                            />
+                            <input
+                              value={propVal}
+                              onChange={e => setPropVal(e.target.value)}
+                              placeholder="new value"
+                              required
+                              className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] text-[#1E293B]"
+                            />
+                          </div>
+                          <div className="flex justify-end gap-1.5">
+                            <Btn variant="ghost" onClick={() => setPropEditOpen(false)}>Cancel</Btn>
+                            <Btn type="submit" disabled={savingProp}>{savingProp ? "Saving…" : "Save"}</Btn>
+                          </div>
+                        </form>
+                      )}
                       <div className="divide-y divide-slate-100 rounded-md border border-slate-200">
                         {Object.entries(sel.properties || {}).filter(([, v]) => typeof v !== "object").length === 0 ? (
                           <p className="px-3 py-2 text-[12px] text-[#475569]">No scalar properties.</p>
@@ -595,9 +796,15 @@ export default function Workspace() {
                             .map(([k, v]) => (
                               <div key={k} className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11.5px]">
                                 <span className="text-[#475569]">{k}</span>
-                                <span className="tnum truncate font-semibold text-[#1E293B]">
+                                <button
+                                  type="button"
+                                  disabled={!can(role, "graph.write")}
+                                  onClick={() => { setPropKey(k); setPropVal(String(v)); setPropEditOpen(true); }}
+                                  className="tnum truncate font-semibold text-[#1E293B] hover:text-[#0F766E] disabled:hover:text-[#1E293B]"
+                                  title={can(role, "graph.write") ? "Click to edit property" : undefined}
+                                >
                                   {typeof v === "number" ? formatNum(v) : String(v)}
-                                </span>
+                                </button>
                               </div>
                             ))
                         )}
@@ -711,6 +918,43 @@ export default function Workspace() {
           <div className="flex justify-end gap-2 pt-2">
             <Btn variant="ghost" onClick={() => setAddOpen(false)}>Cancel</Btn>
             <Btn type="submit" disabled={savingNode}>{savingNode ? "Creating…" : "Create object"}</Btn>
+          </div>
+        </form>
+      </SlideDrawer>
+
+      {/* Connect Objects (Create Relationship) Drawer */}
+      <SlideDrawer open={edgeOpen} title="Connect Business Objects" subtitle="Add a directed causal or operational link between two graph entities." onClose={() => setEdgeOpen(false)}>
+        <form onSubmit={createEdge} className="space-y-4">
+          <label className="block text-[12px] font-semibold text-[#1E293B]">
+            Source object
+            <select value={edgeSrc} onChange={e => setEdgeSrc(e.target.value)} required className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-3 py-2 text-[13px] text-[#1E293B]">
+              {nodes.map(n => <option key={n.id} value={n.id}>{n.name} ({n.type})</option>)}
+            </select>
+          </label>
+          <label className="block text-[12px] font-semibold text-[#1E293B]">
+            Relationship type
+            <select value={edgeType} onChange={e => setEdgeType(e.target.value)} className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-3 py-2 font-mono text-[12.5px] text-[#1E293B]">
+              <option value="supplies">supplies</option>
+              <option value="feeds">feeds</option>
+              <option value="produces">produces</option>
+              <option value="places">places</option>
+              <option value="includes">includes</option>
+              <option value="pays">pays</option>
+              <option value="depends_on">depends_on</option>
+              <option value="links_to">links_to</option>
+            </select>
+          </label>
+          <label className="block text-[12px] font-semibold text-[#1E293B]">
+            Target object
+            <select value={edgeTgt} onChange={e => setEdgeTgt(e.target.value)} required className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-3 py-2 text-[13px] text-[#1E293B]">
+              {nodes.filter(n => n.id !== edgeSrc).map(n => <option key={n.id} value={n.id}>{n.name} ({n.type})</option>)}
+            </select>
+          </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <Btn variant="ghost" onClick={() => setEdgeOpen(false)}>Cancel</Btn>
+            <Btn type="submit" disabled={savingEdge || !edgeSrc || !edgeTgt || edgeSrc === edgeTgt}>
+              {savingEdge ? "Connecting…" : "Create link"}
+            </Btn>
           </div>
         </form>
       </SlideDrawer>

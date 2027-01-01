@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from ..core.tenant import get_ctx
+from ..core.tenant import get_ctx, get_user_record
 from ..core.store import delete as sdelete, insert, list_all, get, update
 from ..core import audit as auditlog
 from ..core import roles as RBAC
@@ -13,6 +13,7 @@ router = APIRouter(prefix="/graph", tags=["graph"])
 
 class NodeIn(BaseModel):
     type: str; name: str; properties: dict = {}; state: str = "active"; confidence: float = 1.0
+    source_systems: list[str] | None = None
 class EdgeIn(BaseModel):
     source_node: str; target_node: str; type: str; properties: dict = {}; formula: str | None = None
 class NodePatch(BaseModel):
@@ -20,12 +21,7 @@ class NodePatch(BaseModel):
 
 
 def _user(ctx: dict) -> dict:
-    from ..core.store import get_user
-    from fastapi import HTTPException
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
+    return get_user_record(ctx)
 
 
 @router.post("/nodes")

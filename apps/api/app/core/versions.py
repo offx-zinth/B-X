@@ -5,6 +5,9 @@ Every major ingestion or approved model change creates a new
 edge_count, formula_count, source, snapshot:{nodes, edges, formulas}}.
 Simulations reference ``base_graph_version`` so results stay reproducible
 even as the live graph evolves.
+
+Scale guarantee: ``current_version``, ``get_version``, and ``list_versions``
+query SQL directly without deserializing historical snapshots into RAM.
 """
 from __future__ import annotations
 from datetime import datetime, timezone
@@ -12,8 +15,7 @@ from . import store as _store
 
 
 def current_version(ctx: dict) -> int:
-    rows = _store.list_all("graph_versions", ctx)
-    return max([r.get("version", 0) for r in rows] or [0])
+    return _store.max_version(ctx)
 
 
 def snapshot(ctx: dict, source: str = "ingest") -> dict:
@@ -24,24 +26,18 @@ def snapshot(ctx: dict, source: str = "ingest") -> dict:
     rec = {
         "version": ver,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "node_count": len(nodes), "edge_count": len(edges),
-        "formula_count": len(formulas), "source": source,
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "formula_count": len(formulas),
+        "source": source,
         "snapshot": {"nodes": nodes, "edges": edges, "formulas": formulas},
     }
     return _store.insert("graph_versions", ctx, rec)
 
 
 def get_version(ctx: dict, version: int) -> dict | None:
-    for r in _store.list_all("graph_versions", ctx):
-        if r.get("version") == version:
-            return r
-    return None
+    return _store.get_version_row(ctx, int(version))
 
 
 def list_versions(ctx: dict) -> list[dict]:
-    rows = _store.list_all("graph_versions", ctx)
-    # strip heavy snapshots from list view
-    out = []
-    for r in sorted(rows, key=lambda x: x.get("version", 0)):
-        out.append({k: v for k, v in r.items() if k != "snapshot"})
-    return out
+    return _store.list_versions_meta(ctx)

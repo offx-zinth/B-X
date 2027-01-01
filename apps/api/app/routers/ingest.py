@@ -9,7 +9,7 @@ recording the same status transitions a future queue worker would emit.
 """
 from fastapi import APIRouter, UploadFile, Depends, HTTPException, BackgroundTasks
 from datetime import datetime, timezone
-from ..core.tenant import get_ctx
+from ..core.tenant import get_ctx, get_user_record
 from ..core.store import insert, list_all, update, get as sget
 from ..core import audit as auditlog
 from ..core import roles as RBAC
@@ -26,12 +26,7 @@ router = APIRouter(prefix="/ingest", tags=["ingest"])
 
 
 def _user(ctx: dict) -> dict:
-    from ..core.store import get_user
-    from fastapi import HTTPException
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
+    return get_user_record(ctx)
 
 
 def process_upload(ctx: dict, filename: str, raw: bytes, allow_large: bool = False) -> dict:
@@ -42,12 +37,19 @@ def process_upload(ctx: dict, filename: str, raw: bytes, allow_large: bool = Fal
     update("data_sources", ctx, src["id"], {"status": "PROCESSING"})
     try:
         cols, rows = ing.parse(filename, raw, allow_large=allow_large)
+        total_rows = ing.csv_row_count(raw) if (filename or "").lower().endswith(".csv") else len(rows)
+        truncated = total_rows > len(rows)
     except Exception as e:
         update("data_sources", ctx, src["id"], {"status": "FAILED", "error": str(e)[:500]})
         auditlog.record(ctx, "ingest.failed", f"source:{src['id']}", after={"error": str(e)[:300]})
         raise
-    update("data_sources", ctx, src["id"], {"status": "parsed", "row_count": len(rows),
-                                            "columns": cols[:50]})
+    update("data_sources", ctx, src["id"], {
+        "status": "parsed",
+        "row_count": len(rows),
+        "total_rows": total_rows,
+        "truncated": truncated,
+        "columns": cols[:50],
+    })
     table = (filename.rsplit(".", 1)[0] if "." in (filename or "") else (filename or "data")).lower()
     ir = irs.detect_ir(table, cols, rows, filename)
     compiled = comp.compile_ir(ir, ctx, insert, list_all, update)
@@ -69,15 +71,29 @@ def process_upload(ctx: dict, filename: str, raw: bytes, allow_large: bool = Fal
     status = "COMPLETED" if compiled["nodes"] else "PARTIAL"
     update("data_sources", ctx, src["id"], {"status": status})
     snap = ver.snapshot(ctx, source=f"ingest:{filename}")
+    try:
+        from ..services import metrics_ts as _mts
+        _mts.record_snapshot(ctx, source=f"ingest:{filename}")
+    except Exception:
+        pass
     METRICS["ingestions"] += 1
     METRICS["ingest_ms"] += int((time.perf_counter() - t0) * 1000)
     auditlog.record(ctx, "ingest.completed", f"source:{src['id']}",
                      after={"file": filename, "nodes": len(compiled["nodes"]),
-                            "edges": len(compiled["edges"]), "version": snap.get("version")})
-    return {"source": {**src, "status": status}, "columns": cols, "ir": ir,
-            "graph": {"nodes": len(compiled["nodes"]), "edges": len(compiled["edges"]),
-                      "version": snap.get("version")},
-            "stats": f"discovered {len(compiled['nodes'])} types, {len(compiled['edges'])} rels from {filename}"}
+                            "edges": len(compiled["edges"]), "version": snap.get("version"),
+                            "truncated": truncated, "total_rows": total_rows})
+    return {
+        "source": {**src, "status": status, "total_rows": total_rows, "truncated": truncated},
+        "columns": cols,
+        "ir": ir,
+        "truncated": truncated,
+        "total_rows": total_rows,
+        "ingested_rows": len(rows),
+        "warning": (f"File contained {total_rows:,} rows; first {len(rows):,} rows ingested." if truncated else None),
+        "graph": {"nodes": len(compiled["nodes"]), "edges": len(compiled["edges"]),
+                  "version": snap.get("version")},
+        "stats": f"discovered {len(compiled['nodes'])} types, {len(compiled['edges'])} rels from {filename}",
+    }
 
 
 def _persist_blob(object_key: str, raw: bytes) -> bool:

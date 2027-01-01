@@ -1,762 +1,874 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
-  ArrowClockwise,
+  ArrowRight,
+  Check,
   CheckCircle,
-  Database,
-  GitBranch,
-  Plug,
-  PlugsConnected,
-  Plus,
-  Trash,
-  UploadSimple,
-  WarningCircle,
-  X,
+  Cube,
+  Factory,
+  Moon,
+  Receipt,
+  ShoppingCart,
+  Sparkle,
+  Sun,
+  User,
+  Warning,
 } from "@phosphor-icons/react";
-import { API, apiFetch, apiForm, emitShellRefresh, formatDate } from "../lib/api";
+import BrandLogo from "../components/BrandLogo";
 import { useAuth } from "../lib/auth";
-import { can } from "../lib/permissions";
-import { Badge, Btn, Card, ConfirmModal, EmptyState, ErrorNote, SectionTitle, Skeleton } from "../components/ui";
-import AiOnboardingPanel from "../components/AiOnboardingPanel";
 
-type ConnectorField = { key: string; label: string; type: string; required?: boolean; placeholder?: string };
-type CatalogConnector = {
-  key: string;
-  name: string;
-  category: string;
-  auth_type: string;
-  description: string;
-  entities_mapped: string[];
-  capabilities: string[];
-  config_fields: ConnectorField[];
-  live_api?: boolean;
-  sync_strategy?: string;
-};
-type Connection = {
-  id: string;
-  provider_key: string;
-  provider_name: string;
-  category: string;
-  name: string;
-  config: Record<string, string>;
-  sync_mode: string;
-  enabled: boolean;
-  health: string;
-  entities_mapped: string[];
-  webhook_url: string;
-  last_sync_at?: string | null;
-  records_synced: number;
-  nodes_linked: number;
-  edges_linked: number;
-};
-type SyncRun = {
-  id: string;
-  connector_name: string;
-  provider_key: string;
-  status: string;
-  trigger: string;
-  rows_synced: number;
-  nodes_linked: number;
-  edges_linked: number;
-  graph_version?: number;
-  duration_ms: number;
-  started_at: string;
-  error?: string | null;
-};
-type FileSource = { id: string; filename: string; row_count: number; status: string; kind?: string; error?: string };
-type Biz = { key: string; label: string; description: string; files: string[]; nodes: number; formulas: number };
+const SAFETY_BUFFER_DAYS = 4;
+const DAILY_ORDERS = 3.5;
+const AVG_ORDER_VALUE = 1420;
+const BASE_MARGIN_RATE = 0.31;
 
-const HEALTH_TONE: Record<string, "good" | "warn" | "bad" | "neutral"> = {
-  healthy: "good",
-  configured: "neutral",
-  degraded: "warn",
-  error: "bad",
-};
+const CONNECTORS = [
+  { name: "Shopify", tag: "Storefront" },
+  { name: "Stripe", tag: "Billing" },
+  { name: "HubSpot", tag: "CRM" },
+  { name: "Zoho CRM", tag: "CRM" },
+  { name: "QuickBooks", tag: "Accounting" },
+  { name: "Xero", tag: "Accounting" },
+];
 
-export default function IntegrationsHub() {
-  const { session, loading: authLoading } = useAuth();
-  const [tab, setTab] = useState<"connected" | "onboard" | "catalog" | "lineage" | "runs">("connected");
-  const [catalog, setCatalog] = useState<CatalogConnector[]>([]);
-  const [categories, setCategories] = useState<string[]>([]);
-  const [connections, setConnections] = useState<Connection[]>([]);
-  const [runs, setRuns] = useState<SyncRun[]>([]);
-  const [lineage, setLineage] = useState<any>(null);
-  const [sources, setSources] = useState<FileSource[]>([]);
-  const [samples, setSamples] = useState<Biz[]>([]);
-  const [catFilter, setCatFilter] = useState("All");
-  const [search, setSearch] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState("");
-  const [msg, setMsg] = useState("");
-  const [err, setErr] = useState("");
+const ERP_COMPARE = [
+  {
+    name: "B-X Nexus",
+    highlight: true,
+    sandbox: "Yes (1-click, zero live edits)",
+    stockout: "Yes (Order & SKU pegging)",
+    margin: "Yes (Exact $ cash & margin hit)",
+    setup: "5 minutes (OAuth overlay)",
+  },
+  {
+    name: "Katana",
+    highlight: false,
+    sandbox: "No (Live recalculation only)",
+    stockout: "Yes (Expected delivery dates)",
+    margin: "No (SKU margin only)",
+    setup: "Weeks (Migrate ops)",
+  },
+  {
+    name: "Cin7 Core",
+    highlight: false,
+    sandbox: "No (Live editing only)",
+    stockout: "Partial (Reorder reports)",
+    margin: "No",
+    setup: "Multi-week setup",
+  },
+  {
+    name: "Zoho One",
+    highlight: false,
+    sandbox: "No (Edit PO + custom SQL)",
+    stockout: "Partial (Backorder views)",
+    margin: "Partial (Manual Analytics)",
+    setup: "Suite lock-in",
+  },
+  {
+    name: "Odoo Enterprise",
+    highlight: false,
+    sandbox: "Partial (Duplicate staging DB)",
+    stockout: "Yes (MPS forecast)",
+    margin: "No (Units only)",
+    setup: "Months + partner",
+  },
+  {
+    name: "Dynamics 365 BC",
+    highlight: false,
+    sandbox: "Yes (Planning Worksheet)",
+    stockout: "Yes (Order pegging)",
+    margin: "Partial (Needs Power BI)",
+    setup: "Consultants required",
+  },
+];
 
-  // Connect modal state
-  const [modalSpec, setModalSpec] = useState<CatalogConnector | null>(null);
-  const [connName, setConnName] = useState("");
-  const [syncMode, setSyncMode] = useState("hourly");
-  const [cfgVals, setCfgVals] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
-  const [disconnectTarget, setDisconnectTarget] = useState<Connection | null>(null);
-  const [copiedWh, setCopiedWh] = useState("");
+const PLANS = [
+  {
+    key: "starter",
+    name: "Starter",
+    priceInr: "Free",
+    priceSub: "₹0 / month · Up to 5 seats",
+    tagline: "Essential operating graph & read-only connections for small ops teams.",
+    cta: "Get Started",
+    href: "/signup",
+    popular: false,
+    features: [
+      "Up to 8 connected apps & CSV imports",
+      "Unified financial ledger & 1,000 entities",
+      "250 AI Analyst queries / month",
+      "Scheduled sync & audit export",
+    ],
+  },
+  {
+    key: "growth",
+    name: "Growth",
+    priceInr: "₹14,999",
+    priceSub: "/mo · $299/mo · Up to 25 seats",
+    tagline: "Full bidirectional What-If simulation sandbox & approval-gated write-backs.",
+    cta: "Start 14-Day Trial",
+    href: "/signup?plan=growth",
+    popular: true,
+    features: [
+      "25 connected apps & 25,000 graph entities",
+      "Full deterministic What-If simulation sandbox",
+      "Approval-gated write-backs (Stripe, HubSpot, Zoho, Slack)",
+      "3,000 AI Analyst queries / month",
+    ],
+  },
+  {
+    key: "enterprise",
+    name: "Enterprise",
+    priceInr: "₹49,999",
+    priceSub: "/mo · $1,200/mo · Up to 500 seats",
+    tagline: "Dedicated isolation, 200+ connectors, custom SLA, and compliance controls.",
+    cta: "Contact Sales",
+    href: "/signup?plan=enterprise",
+    popular: false,
+    features: [
+      "200+ connectors & 250,000 graph entities",
+      "50,000 AI Analyst queries / month",
+      "SSO/MFA enforcement & Postgres RLS isolation",
+      "Dedicated onboarding & 99.9% SLA",
+    ],
+  },
+];
 
-  const canWrite = can(session?.role, "ingest.write");
+function fmtUsd(n: number) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  }).format(Math.round(n));
+}
 
-  const load = useCallback(async () => {
-    if (!session) { setLoading(false); return; }
-    setErr("");
-    try {
-      const [cRes, lRes, rRes, linRes, sRes, bRes] = await Promise.all([
-        apiFetch("/integrations/catalog"),
-        apiFetch("/integrations/"),
-        apiFetch("/integrations/runs?limit=50"),
-        apiFetch("/integrations/lineage"),
-        apiFetch("/ingest/sources"),
-        apiFetch("/ingest/sample-catalog"),
-      ]);
-      if (cRes.ok) {
-        const cj = await cRes.json();
-        setCatalog(cj.connectors || []);
-        setCategories(["All", ...(cj.categories || [])]);
-      }
-      if (lRes.ok) setConnections(await lRes.json());
-      if (rRes.ok) setRuns(await rRes.json());
-      if (linRes.ok) setLineage(await linRes.json());
-      if (sRes.ok) setSources(await sRes.json());
-      if (bRes.ok) {
-        const bj = await bRes.json();
-        setSamples(bj.businesses || []);
-      }
-    } catch (e: any) {
-      setErr(e?.message || "Failed to load integrations hub");
-    } finally {
-      setLoading(false);
-    }
-  }, [session]);
+export default function LandingPage() {
+  const { session } = useAuth();
+  const [dark, setDark] = useState(true);
+  const [delayDays, setDelayDays] = useState(12);
+  const [freightPct, setFreightPct] = useState(10);
+  const [writeBackApproved, setWriteBackApproved] = useState(true);
+  const [opsApproved, setOpsApproved] = useState(false);
+  const [activeGraphNode, setActiveGraphNode] = useState<"customer" | "order" | "invoice" | "product" | "supplier">("order");
+  const [aiRan, setAiRan] = useState(false);
 
   useEffect(() => {
-    if (!authLoading) load();
-  }, [authLoading, load]);
+    try {
+      const saved = localStorage.getItem("bx_landing_theme");
+      if (saved === "light") setDark(false);
+      else if (saved === "dark") setDark(true);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
-  // Automatic OAuth callback handler (e.g. Zoho redirect ?code=...&accounts-server=...)
-  useEffect(() => {
-    if (authLoading || !session || typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get("code");
-    if (!code) return;
-    const accountsServer = params.get("accounts-server") || "https://accounts.zoho.com";
-    const redirectUri = `${window.location.origin}${window.location.pathname}`;
-    window.history.replaceState({}, "", window.location.pathname);
-    setMsg("Completing Zoho OAuth authorization…");
-    setErr("");
-    apiFetch("/integrations/oauth/zoho/exchange", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, accounts_server: accountsServer, redirect_uri: redirectUri }),
-    })
-      .then(async r => {
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.detail || "OAuth exchange failed");
-        const cid = j.integration?.id;
-        setMsg("Zoho CRM authorized! Syncing live CRM records…");
-        if (cid) {
-          await apiFetch(`/integrations/${encodeURIComponent(cid)}/sync`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ live: true }),
-          });
-        }
-        emitShellRefresh();
-        await load();
-        setMsg("Zoho CRM connected and synced live!");
-      })
-      .catch((e: any) => {
-        setErr(e?.message || "Zoho OAuth failed");
-        setMsg("");
-      });
-  }, [authLoading, session, load]);
-
-  function openConnect(spec: CatalogConnector) {
-    setModalSpec(spec);
-    setConnName(`${spec.name} — Prod`);
-    setSyncMode("hourly");
-    setCfgVals({});
-    setErr("");
+  function toggleTheme(nextDark: boolean) {
+    setDark(nextDark);
+    try {
+      localStorage.setItem("bx_landing_theme", nextDark ? "dark" : "light");
+    } catch {
+      // ignore
+    }
   }
 
-  async function saveConnection(e: React.FormEvent) {
-    e.preventDefault();
-    if (!modalSpec) return;
-    setSaving(true); setErr(""); setMsg("");
-    try {
-      const r = await apiFetch("/integrations/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider_key: modalSpec.key,
-          name: connName.trim() || modalSpec.name,
-          config: cfgVals,
-          sync_mode: syncMode,
-        }),
-      });
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        throw new Error(j.detail || "Failed to save integration");
+  const sim = useMemo(() => {
+    const exposedDays = Math.max(0, delayDays - SAFETY_BUFFER_DAYS);
+    const affectedOrders = delayDays === 0 ? 0 : Math.max(1, Math.round(delayDays * DAILY_ORDERS));
+    const revenueAtRisk = affectedOrders * AVG_ORDER_VALUE;
+    const delayMarginHit = exposedDays * DAILY_ORDERS * AVG_ORDER_VALUE * BASE_MARGIN_RATE * 0.85;
+    const freightPenalty = affectedOrders * 95 * (freightPct / 100);
+    const marginImpact = Math.round(delayMarginHit + freightPenalty);
+
+    const baseDate = new Date();
+    const daysToStockout = Math.max(2, 16 - Math.round(delayDays * 0.65));
+    const stockoutDt = new Date(baseDate.getTime() + daysToStockout * 86400000);
+    const stockoutLabel =
+      delayDays <= SAFETY_BUFFER_DAYS
+        ? "No stockout"
+        : stockoutDt.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
+    return {
+      affectedOrders,
+      revenueAtRisk,
+      marginImpact,
+      stockoutLabel,
+      exposedDays,
+    };
+  }, [delayDays, freightPct]);
+
+  // Dynamic SVG curve points for Deterministic What-If Sandbox card
+  const curvePaths = useMemo(() => {
+    const drop = Math.min(46, Math.round(delayDays * 1.9 + freightPct * 0.35));
+    const baseline = "M 8 86 C 55 82, 95 72, 145 52 C 185 38, 225 28, 272 20";
+    const shocked = `M 8 86 C 55 84, 95 ${76 + Math.round(drop * 0.25)}, 145 ${56 + Math.round(drop * 0.65)} C 185 ${44 + drop}, 225 ${36 + Math.round(drop * 0.92)}, 272 ${28 + Math.round(drop * 0.78)}`;
+    const band = `${baseline} L 272 ${28 + Math.round(drop * 0.78)} C 225 ${36 + Math.round(drop * 0.92)}, 185 ${44 + drop}, 145 ${56 + Math.round(drop * 0.65)} C 95 ${76 + Math.round(drop * 0.25)}, 55 84, 8 86 Z`;
+    return { baseline, shocked, band };
+  }, [delayDays, freightPct]);
+
+  // Theme tokens strictly locked to Teal (#0D9488 / #0F766E / #14B8A6), Slate (#0B1220 / #111A2B / #1E293B / #475569), Off-White (#F8F7F4 / #FFFFFF)
+  const t = dark
+    ? {
+        pageBg: "bg-[#0B1220] text-[#F8F7F4]",
+        navBg: "bg-[#0B1220]/90 border-slate-800/80",
+        sectionDivider: "border-slate-800/80",
+        bandBg: "bg-[#0F172A]/70",
+        card: "bg-[#111A2B] border-slate-800/90 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.6)]",
+        cardInner: "bg-[#0C1423] border-slate-800/80",
+        pill: "bg-[#0D9488]/15 border-[#14B8A6]/30 text-[#5EEAD4]",
+        textPrimary: "text-[#F8F7F4]",
+        textSecondary: "text-slate-300",
+        textMuted: "text-slate-400",
+        btnGhost: "bg-slate-900/90 border-slate-700 text-slate-200 hover:bg-slate-800",
+        nodeBg: "bg-[#132035] border-slate-700/90 text-slate-100",
+        nodeActive: "bg-[#0F2A33] border-[#14B8A6] text-[#F8F7F4] shadow-[0_0_0_1px_rgba(20,184,166,0.45)]",
+        tealText: "text-[#2DD4BF]",
+        tealBtn: "bg-[#0D9488] hover:bg-[#0F766E] text-white",
+        popularCard: "bg-[#111E30] border-[#14B8A6] shadow-[0_0_0_1px_rgba(20,184,166,0.4),0_20px_50px_-20px_rgba(13,148,136,0.35)]",
+        tableHeader: "bg-[#0F172A] text-slate-400",
+        tableRow: "border-slate-800/80",
       }
-      const created = await r.json();
-      setModalSpec(null);
-      setTab("connected");
-      emitShellRefresh();
-      setMsg(`Connected ${created.name}. ${modalSpec.live_api ? "Click Sync to pull live records." : "Push JSON to its Webhook URL or import via AI Onboarding."}`);
-      await load();
-    } catch (e: any) {
-      setErr(e?.message || "Connection failed");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function testConn(id: string) {
-    setBusyId(`test:${id}`); setErr(""); setMsg("");
-    try {
-      const r = await apiFetch(`/integrations/${encodeURIComponent(id)}/test`, { method: "POST" });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.detail || "Test failed");
-      setMsg(j.ok ? `Connection healthy — ${j.detail}` : `Connection degraded — ${j.detail}`);
-      await load();
-    } catch (e: any) {
-      setErr(e?.message || "Test failed");
-    } finally {
-      setBusyId("");
-    }
-  }
-
-  async function syncConn(id: string, name: string) {
-    setBusyId(`sync:${id}`); setErr(""); setMsg("");
-    try {
-      const r = await apiFetch(`/integrations/${encodeURIComponent(id)}/sync`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.detail || "Sync failed");
-      emitShellRefresh();
-      setMsg(
-        `Synced ${name}: ${j.graph?.rows ?? 0} records → ${j.graph?.nodes ?? 0} entities, ${j.graph?.edges ?? 0} links (graph v${j.graph?.version ?? "?"}).`,
-      );
-      await load();
-    } catch (e: any) {
-      setErr(e?.message || "Sync failed");
-    } finally {
-      setBusyId("");
-    }
-  }
-
-  async function confirmDisconnect() {
-    if (!disconnectTarget) return;
-    const id = disconnectTarget.id;
-    setBusyId(`del:${id}`); setErr(""); setMsg("");
-    try {
-      const r = await apiFetch(`/integrations/${encodeURIComponent(id)}`, { method: "DELETE" });
-      if (!r.ok) throw new Error("Disconnect failed");
-      setDisconnectTarget(null);
-      emitShellRefresh();
-      setMsg("Integration disconnected.");
-      await load();
-    } catch (e: any) {
-      setErr(e?.message || "Disconnect failed");
-    } finally {
-      setBusyId("");
-    }
-  }
-
-  async function uploadFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    setErr(""); setMsg(`Ingesting ${f.name}…`);
-    try {
-      const r = await apiForm("/ingest/upload", f);
-      emitShellRefresh();
-      setMsg(r.stats || `Ingested ${f.name}`);
-      await load();
-    } catch (ex: any) {
-      setErr(ex?.message || "File import failed");
-      setMsg("");
-    }
-  }
-
-  async function loadSample(key: string) {
-    setBusyId(`sample:${key}`); setErr(""); setMsg("");
-    try {
-      const r = await apiFetch(`/ingest/seed/${encodeURIComponent(key)}`, { method: "POST" });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.detail || "Sample load failed");
-      emitShellRefresh();
-      setMsg(`Loaded ${key}: ${j.nodes ?? 0} entities, ${j.edges ?? 0} links.`);
-      await load();
-    } catch (e: any) {
-      setErr(e?.message || "Sample load failed");
-    } finally {
-      setBusyId("");
-    }
-  }
-
-  const filteredCatalog = useMemo(() => {
-    const ql = search.trim().toLowerCase();
-    return catalog.filter(c => {
-      if (catFilter !== "All" && c.category !== catFilter) return false;
-      if (!ql) return true;
-      return `${c.name} ${c.category} ${c.description} ${c.entities_mapped.join(" ")}`.toLowerCase().includes(ql);
-    });
-  }, [catalog, catFilter, search]);
+    : {
+        pageBg: "bg-[#F8F7F4] text-[#1E293B]",
+        navBg: "bg-[#F8F7F4]/90 border-slate-200/90",
+        sectionDivider: "border-slate-200/90",
+        bandBg: "bg-[#F1EFE9]/80",
+        card: "bg-white border-slate-200/90 shadow-[0_12px_36px_-18px_rgba(15,23,42,0.14)]",
+        cardInner: "bg-[#F8F7F4] border-slate-200/80",
+        pill: "bg-[#0D9488]/10 border-[#0D9488]/25 text-[#0F766E]",
+        textPrimary: "text-[#0F172A]",
+        textSecondary: "text-slate-600",
+        textMuted: "text-slate-500",
+        btnGhost: "bg-white border-slate-300 text-[#1E293B] hover:bg-slate-50",
+        nodeBg: "bg-[#F8F7F4] border-slate-200 text-[#1E293B]",
+        nodeActive: "bg-[#F0FDFA] border-[#0D9488] text-[#0F172A] shadow-[0_0_0_1px_rgba(13,148,136,0.28)]",
+        tealText: "text-[#0F766E]",
+        tealBtn: "bg-[#0F766E] hover:bg-[#0D9488] text-white",
+        popularCard: "bg-white border-[#0D9488] shadow-[0_0_0_1px_rgba(13,148,136,0.35),0_20px_50px_-24px_rgba(15,118,110,0.22)]",
+        tableHeader: "bg-[#F8F7F4] text-slate-500",
+        tableRow: "border-slate-200/80",
+      };
 
   return (
-    <main className="mx-auto max-w-[1600px] space-y-4 px-5 py-4">
-      {/* Compact Enterprise Command Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="font-display text-[18px] font-semibold tracking-tight text-[#1E293B]">
-              Integrations & Data Pipelines
-            </h1>
-            <Badge tone="good">{connections.length} connected</Badge>
-            <Badge>{catalog.length} connectors</Badge>
-          </div>
-          <p className="mt-0.5 text-[12px] text-[#475569]">
-            Connect disconnected ERPs, CRMs, finance apps, databases, and webhooks into one end-to-end traceable operating graph.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <label className={`btn inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12.5px] font-semibold text-[#1E293B] hover:bg-slate-50 ${!canWrite ? "pointer-events-none opacity-40" : ""}`}>
-            <UploadSimple size={14} weight="bold" /> Import file
-            <input type="file" className="sr-only" onChange={uploadFile} disabled={!canWrite} />
-          </label>
-          <Btn variant="ghost" onClick={() => setTab("onboard")} disabled={!canWrite}>
-            AI Onboard any format
-          </Btn>
-          <Btn onClick={() => setTab("catalog")} disabled={!canWrite}>
-            <Plus size={14} weight="bold" /> Connect app / DB
-          </Btn>
-        </div>
-      </div>
-
-      {/* Live End-to-End Telemetry Strip */}
-      <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-4">
-        <Card className="px-4 py-3">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Connected Systems</p>
-          <p className="tnum mt-1 font-display text-[22px] font-semibold text-[#1E293B]">{connections.length}</p>
-          <p className="tnum font-mono text-[11px] text-[#475569]">{sources.length} file imports · {runs.length} sync runs</p>
-        </Card>
-        <Card className="px-4 py-3">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Unified Graph Objects</p>
-          <p className="tnum mt-1 font-display text-[22px] font-semibold text-[#1E293B]">{lineage?.total_entities ?? 0}</p>
-          <p className="tnum font-mono text-[11px] text-[#475569]">{lineage?.total_links ?? 0} tracked relationships</p>
-        </Card>
-        <Card className="px-4 py-3">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Cross-System Bridges</p>
-          <p className="tnum mt-1 font-display text-[22px] font-semibold text-[#0F766E]">{lineage?.cross_system_bridges ?? 0}</p>
-          <p className="font-mono text-[11px] text-[#475569]">links spanning distinct apps</p>
-        </Card>
-        <Card className="px-4 py-3">
-          <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Disconnected / Blind Spots</p>
-          <p className="tnum mt-1 font-display text-[22px] font-semibold text-amber-600">{lineage?.disconnected_count ?? 0}</p>
-          <p className="tnum font-mono text-[11px] text-[#475569]">{lineage?.untracked_count ?? 0} missing provenance</p>
-        </Card>
-      </div>
-
-      {msg && (
-        <div className="flex items-center gap-2 rounded-md border border-teal-200 bg-[#F0FDFA] px-3 py-2 text-[12.5px] font-medium text-[#0F766E]">
-          <CheckCircle size={15} weight="fill" /> {msg}
-        </div>
-      )}
-      {err && <ErrorNote msg={err} />}
-
-      {/* Software Tabs */}
-      <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200">
-        {[
-          { id: "connected", label: `Connected (${connections.length})` },
-          { id: "onboard", label: "AI Onboarding" },
-          { id: "catalog", label: `Catalog (${catalog.length})` },
-          { id: "lineage", label: "Lineage & Bridges" },
-          { id: "runs", label: `Sync Runs (${runs.length + sources.length})` },
-        ].map(t => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id as any)}
-            className={`whitespace-nowrap border-b-2 px-3.5 py-2 text-[12.5px] font-semibold transition-colors ${
-              tab === t.id
-                ? "border-[#0D9488] text-[#1E293B]"
-                : "border-transparent text-[#475569] hover:text-[#1E293B]"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-
-      {loading ? (
-        <div className="space-y-3"><Skeleton className="h-32" /><Skeleton className="h-48" /></div>
-      ) : tab === "onboard" ? (
-        <AiOnboardingPanel canWrite={canWrite} onApplied={load} />
-      ) : tab === "connected" ? (
-        connections.length === 0 ? (
-          <EmptyState
-            title="No external systems connected yet"
-            body="Connect your ERP, CRM, billing, database, or webhook pipelines so B-X Nexus can unify scattered business data into one end-to-end tracked operating graph."
-            action={
-              <div className="flex flex-wrap justify-center gap-2">
-                <Btn onClick={() => setTab("catalog")}><Plug size={14} weight="bold" /> Browse {catalog.length} connectors</Btn>
-                <Link href="/workspace"><Btn variant="ghost">Open Operating Graph</Btn></Link>
+    <div className={`min-h-screen transition-colors duration-200 ${t.pageBg}`}>
+      {/* Top Navbar */}
+      <header className={`sticky top-0 z-40 border-b backdrop-blur-md ${t.navBg}`}>
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5 sm:px-8">
+          <Link href="/" className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0D9488] p-1 text-white">
+              <BrandLogo className="h-6 w-6" />
+            </div>
+            <div className="leading-tight">
+              <div className={`text-[14px] font-bold tracking-tight ${t.textPrimary}`}>B-X Nexus</div>
+              <div className={`text-[9px] font-semibold uppercase tracking-[0.14em] ${t.textMuted}`}>
+                Operational Intelligence
               </div>
-            }
-          />
-        ) : (
-          <Card className="overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12px]">
-                <thead className="border-b border-slate-200 bg-[#F8F7F4] font-mono text-[10px] uppercase tracking-[0.08em] text-[#475569]">
-                  <tr>
-                    <th className="px-3 py-2">Connection</th>
-                    <th className="px-3 py-2">Health</th>
-                    <th className="px-3 py-2">Schedule</th>
-                    <th className="px-3 py-2">Graph Impact</th>
-                    <th className="hidden px-3 py-2 xl:table-cell">Entities</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {connections.map(c => (
-                    <tr key={c.id} className="hover:bg-slate-50/70">
-                      <td className="px-3 py-2.5">
-                        <p className="font-semibold text-[#1E293B]">{c.name}</p>
-                        <p className="font-mono text-[10px] text-[#475569]">{c.provider_name} · {c.category}</p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(`${API}${c.webhook_url}`);
-                            setCopiedWh(c.id);
-                            setTimeout(() => setCopiedWh(""), 1400);
-                          }}
-                          className="mt-0.5 font-mono text-[9.5px] text-[#0F766E] hover:underline"
-                          title={`Copy webhook endpoint: ${API}${c.webhook_url}`}
-                        >
-                          {copiedWh === c.id ? "Webhook URL copied" : "Copy webhook URL"}
-                        </button>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <Badge tone={HEALTH_TONE[c.health] || "neutral"}>{c.health}</Badge>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[10.5px] uppercase text-[#475569]">{c.sync_mode}</td>
-                      <td className="tnum px-3 py-2.5 font-mono text-[11px] text-[#1E293B]">
-                        {c.records_synced} rows · <span className="text-[#0F766E]">{c.nodes_linked}n/{c.edges_linked}e</span>
-                        {c.last_sync_at && <span className="block text-[9.5px] text-slate-400">{formatDate(c.last_sync_at)}</span>}
-                      </td>
-                      <td className="hidden px-3 py-2.5 xl:table-cell">
-                        <div className="flex flex-wrap gap-1">
-                          {(c.entities_mapped || []).slice(0, 3).map(e => <Badge key={e}>{e}</Badge>)}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <Btn variant="ghost" disabled={!canWrite || !!busyId} onClick={() => testConn(c.id)}>
-                            {busyId === `test:${c.id}` ? "…" : "Test"}
-                          </Btn>
-                          <Btn disabled={!canWrite || !!busyId} onClick={() => syncConn(c.id, c.name)}>
-                            <ArrowClockwise size={12} weight="bold" /> {busyId === `sync:${c.id}` ? "…" : "Sync"}
-                          </Btn>
-                          <button
-                            type="button"
-                            disabled={!canWrite || !!busyId}
-                            onClick={() => setDisconnectTarget(c)}
-                            title="Disconnect"
-                            className="rounded border border-slate-200 p-1.5 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
-                          >
-                            <Trash size={13} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
-          </Card>
-        )
-      ) : tab === "catalog" ? (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap gap-1.5">
-              {categories.map(cat => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setCatFilter(cat)}
-                  className={`rounded-md px-2.5 py-1 text-[12px] font-semibold transition-colors ${
-                    catFilter === cat ? "bg-[#1E293B] text-white" : "border border-slate-200 bg-white text-[#475569] hover:bg-slate-50"
-                  }`}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-            <input
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              placeholder="Filter SAP, Salesforce, Postgres, Stripe…"
-              className="w-64 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12.5px] text-[#1E293B]"
-            />
-          </div>
+          </Link>
 
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {filteredCatalog.map(spec => {
-              const existing = connections.filter(c => c.provider_key === spec.key).length;
-              return (
-                <Card key={spec.key} className="flex flex-col justify-between p-4">
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#0F766E]">{spec.category}</p>
-                        <h3 className="mt-0.5 font-display text-[15px] font-semibold text-[#1E293B]">{spec.name}</h3>
-                      </div>
-                      <div className="flex shrink-0 flex-col items-end gap-1">
-                        {existing > 0 ? <Badge tone="good">{existing} active</Badge> : null}
-                        <Badge tone={spec.live_api ? "good" : "neutral"}>
-                          {spec.live_api ? "Live Pull API" : "Webhook / Onboard"}
-                        </Badge>
-                      </div>
-                    </div>
-                    <p className="mt-1.5 text-[12px] leading-relaxed text-[#475569]">{spec.description}</p>
-                    <div className="mt-3 flex flex-wrap gap-1">
-                      {spec.entities_mapped.map(e => (
-                        <span key={e} className="rounded bg-[#F8F7F4] px-1.5 py-0.5 font-mono text-[10px] text-[#475569] ring-1 ring-slate-200">
-                          {e}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
-                    <span className="font-mono text-[10px] text-slate-400">{spec.capabilities.join(" · ")}</span>
-                    <Btn disabled={!canWrite} onClick={() => openConnect(spec)}>
-                      <PlugsConnected size={13} weight="bold" /> Connect
-                    </Btn>
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-        </div>
-      ) : tab === "lineage" ? (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Card className="p-4">
-            <SectionTitle kicker="Cross-System Bridges" title="Connected data flows across apps" hint="Relationships linking entities ingested from different systems or sources." />
-            <div className="mt-3 space-y-2">
-              {(lineage?.bridges || []).length === 0 ? (
-                <p className="py-4 text-[12.5px] text-[#475569]">
-                  Connect and sync two or more systems (e.g. Salesforce + SAP + Stripe) to trace cross-system bridges here.
-                </p>
-              ) : (
-                (lineage.bridges as any[]).map((b, i) => (
-                  <div key={b.edge_id || i} className="flex flex-wrap items-center gap-2 rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-[12px]">
-                    <Badge tone="good">{b.from_system}</Badge>
-                    <span className="font-semibold text-[#1E293B]">{b.from_node}</span>
-                    <span className="font-mono text-[11px] text-[#0F766E]">—{b.relation}→</span>
-                    <span className="font-semibold text-[#1E293B]">{b.to_node}</span>
-                    <Badge>{b.to_system}</Badge>
-                  </div>
-                ))
-              )}
-            </div>
-          </Card>
+          <nav className={`hidden items-center gap-6 text-[13px] font-medium md:flex ${t.textSecondary}`}>
+            <a href="#platform" className="transition hover:text-[#0D9488]">Platform</a>
+            <a href="#hero-graph" className="transition hover:text-[#0D9488]">Business Graph</a>
+            <a href="#sandbox" className="transition hover:text-[#0D9488]">What-If Sandbox</a>
+            <a href="#compare" className="transition hover:text-[#0D9488]">Compare</a>
+            <a href="#pricing" className="transition hover:text-[#0D9488]">Pricing</a>
+          </nav>
 
-          <Card className="p-4">
-            <div className="flex items-start justify-between gap-2">
-              <SectionTitle kicker="Blind Spot Detector" title="Disconnected & untracked entities" hint="Objects with zero links or missing system provenance." />
-              <Link href="/workspace" className="font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Inspect in Graph →</Link>
-            </div>
-            <div className="mt-3 space-y-2">
-              {(lineage?.disconnected_entities || []).length === 0 ? (
-                <p className="flex items-center gap-1.5 py-4 text-[12.5px] text-[#0F766E]">
-                  <CheckCircle size={15} weight="fill" /> Every entity in the graph is connected end-to-end.
-                </p>
-              ) : (
-                (lineage.disconnected_entities as any[]).map((d: any) => (
-                  <div key={d.id} className="flex items-center justify-between rounded-md border border-amber-200 bg-amber-50/50 px-3 py-2 text-[12px]">
-                    <span className="flex items-center gap-2 font-medium text-[#1E293B]">
-                      <WarningCircle size={14} className="text-amber-600" /> {d.name}
-                    </span>
-                    <Badge tone="warn">{d.type}</Badge>
-                  </div>
-                ))
-              )}
-            </div>
-          </Card>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
-            <Card className="overflow-hidden">
-              <div className="border-b border-slate-200 px-4 py-3">
-                <SectionTitle kicker="Execution Log" title="Integration sync runs" />
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead className="border-b border-slate-200 bg-[#F8F7F4] font-mono text-[10px] uppercase text-[#475569]">
-                    <tr>
-                      <th className="px-4 py-2">Connector</th>
-                      <th className="px-4 py-2">Status</th>
-                      <th className="px-4 py-2">Trigger</th>
-                      <th className="px-4 py-2">Synced</th>
-                      <th className="px-4 py-2">Duration</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {runs.length === 0 ? (
-                      <tr><td colSpan={5} className="px-4 py-5 text-[#475569]">No connector sync runs yet.</td></tr>
-                    ) : (
-                      runs.map(r => (
-                        <tr key={r.id}>
-                          <td className="px-4 py-2.5">
-                            <p className="font-semibold text-[#1E293B]">{r.connector_name}</p>
-                            {r.error && <p className="mt-0.5 max-w-md truncate font-mono text-[10.5px] text-red-600" title={r.error}>{r.error}</p>}
-                          </td>
-                          <td className="px-4 py-2.5"><Badge tone={r.status === "COMPLETED" ? "good" : r.status === "FAILED" ? "bad" : "warn"}>{r.status}</Badge></td>
-                          <td className="px-4 py-2.5 font-mono text-[11px] text-[#475569]">{r.trigger}</td>
-                          <td className="tnum px-4 py-2.5 font-mono text-[11px]">{r.rows_synced}r · {r.nodes_linked}n · v{r.graph_version ?? "—"}</td>
-                          <td className="tnum px-4 py-2.5 font-mono text-[11px] text-[#475569]">{r.duration_ms}ms</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </Card>
-
-            <Card className="p-4 space-y-4">
-              <SectionTitle kicker="Direct Imports" title="File & batch uploads" hint="CSV, XLSX, PDF, or JSON exports normalized into typed objects." />
-              <label className={`grid cursor-pointer place-items-center rounded-lg border border-dashed border-slate-300 bg-[#F8F7F4] px-4 py-6 text-center text-[12.5px] text-[#475569] hover:border-[#0D9488] ${!canWrite ? "pointer-events-none opacity-40" : ""}`}>
-                <UploadSimple size={18} className="mb-1 text-[#0F766E]" />
-                Drop CSV / XLSX / PDF / JSON or browse
-                <input type="file" className="sr-only" onChange={uploadFile} disabled={!canWrite} />
-              </label>
-
-              {sources.length > 0 && (
-                <div className="divide-y divide-slate-100 border-t border-slate-200 pt-2">
-                  {sources.slice(0, 6).map(s => (
-                    <div key={s.id} className="flex items-center justify-between py-2 text-[12px]">
-                      <span className="truncate font-medium text-[#1E293B]">{s.filename}</span>
-                      <span className="tnum shrink-0 font-mono text-[10.5px] text-[#475569]">{s.row_count} rows</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {samples.length > 0 && (
-                <div className="border-t border-slate-200 pt-3">
-                  <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Reference datasets</p>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {samples.map(b => (
-                      <button
-                        key={b.key}
-                        type="button"
-                        disabled={!canWrite || !!busyId}
-                        onClick={() => loadSample(b.key)}
-                        className="rounded border border-slate-200 bg-[#F8F7F4] px-2 py-1 text-[11px] font-semibold text-[#1E293B] hover:border-teal-300 disabled:opacity-40"
-                      >
-                        {busyId === `sample:${b.key}` ? "Loading…" : b.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </Card>
-          </div>
-        </div>
-      )}
-
-      {/* Connect App / Database Modal */}
-      {modalSpec && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-[70] flex items-start justify-center bg-slate-900/50 pt-[10vh] backdrop-blur-[1px]" onClick={() => setModalSpec(null)}>
-          <div className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-300 bg-white shadow-2xl" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between border-b border-slate-200 bg-[#1E293B] px-5 py-3.5 text-white">
-              <div className="flex items-center gap-2.5">
-                <Database size={18} className="text-[#14B8A6]" />
-                <div>
-                  <h2 className="font-display text-[15px] font-semibold">Connect {modalSpec.name}</h2>
-                  <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-teal-300/80">{modalSpec.category}</p>
-                </div>
-              </div>
-              <button type="button" onClick={() => setModalSpec(null)} className="rounded p-1 text-slate-300 hover:bg-slate-700 hover:text-white">
-                <X size={16} />
+          <div className="flex items-center gap-2.5">
+            {/* Light / Dark Toggle */}
+            <div
+              className={`flex items-center rounded-lg border p-0.5 text-[11px] font-medium ${
+                dark ? "border-slate-700 bg-slate-900" : "border-slate-200 bg-white"
+              }`}
+              role="group"
+              aria-label="Color theme"
+            >
+              <button
+                type="button"
+                onClick={() => toggleTheme(false)}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 transition ${
+                  !dark ? "bg-[#0F766E] text-white" : "text-slate-400 hover:text-slate-200"
+                }`}
+                title="Warm Off-White Light Mode"
+              >
+                <Sun size={12} weight="bold" />
+                <span className="hidden sm:inline">Light</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleTheme(true)}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 transition ${
+                  dark ? "bg-[#0D9488] text-white" : "text-slate-500 hover:text-slate-800"
+                }`}
+                title="Deep Slate Dark Mode"
+              >
+                <Moon size={12} weight="bold" />
+                <span className="hidden sm:inline">Dark</span>
               </button>
             </div>
 
-            <form onSubmit={saveConnection} className="space-y-3.5 p-5">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block text-[12px] font-semibold text-[#1E293B]">
-                  Connection name
-                  <input
-                    required
-                    value={connName}
-                    onChange={e => setConnName(e.target.value)}
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 text-[13px]"
-                  />
-                </label>
-                <label className="block text-[12px] font-semibold text-[#1E293B]">
-                  Sync schedule
-                  <select
-                    value={syncMode}
-                    onChange={e => setSyncMode(e.target.value)}
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 text-[13px]"
-                  >
-                    <option value="hourly">Hourly incremental</option>
-                    <option value="daily">Daily snapshot</option>
-                    <option value="webhook">Real-time webhook</option>
-                    <option value="manual">Manual on-demand</option>
-                  </select>
-                </label>
-              </div>
-
-              <div className="space-y-2.5 border-t border-slate-200 pt-3">
-                {modalSpec.config_fields.map(f => (
-                  <label key={f.key} className="block text-[12px] font-semibold text-[#1E293B]">
-                    {f.label} {f.required && <span className="text-red-600">*</span>}
-                    <input
-                      type={f.type === "password" ? "password" : "text"}
-                      required={f.required}
-                      placeholder={f.placeholder || ""}
-                      value={cfgVals[f.key] || ""}
-                      onChange={e => setCfgVals(prev => ({ ...prev, [f.key]: e.target.value }))}
-                      className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 font-mono text-[12px]"
-                    />
-                  </label>
-                ))}
-              </div>
-
-              <div className="rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-[11.5px] text-[#475569]">
-                <span className="inline-flex items-center gap-1 font-semibold text-[#1E293B]"><GitBranch size={13} className="text-[#0F766E]" /> Entities unified:</span>{" "}
-                {modalSpec.entities_mapped.join(" · ")}
-              </div>
-
-              <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
-                <Btn variant="ghost" onClick={() => setModalSpec(null)}>Cancel</Btn>
-                <Btn type="submit" disabled={saving}>{saving ? "Connecting…" : "Save connection"}</Btn>
-              </div>
-            </form>
+            {session ? (
+              <Link
+                href="/dashboard"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12.5px] font-semibold transition ${t.tealBtn}`}
+              >
+                Open Workspace <ArrowRight size={14} weight="bold" />
+              </Link>
+            ) : (
+              <>
+                <Link
+                  href="/login"
+                  className={`hidden rounded-lg px-3 py-2 text-[12.5px] font-medium transition sm:inline-flex ${t.textSecondary} hover:text-[#0D9488]`}
+                >
+                  Sign In
+                </Link>
+                <Link
+                  href="/signup"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12.5px] font-semibold transition ${t.tealBtn}`}
+                >
+                  Connect Your Stack <ArrowRight size={14} weight="bold" />
+                </Link>
+              </>
+            )}
           </div>
         </div>
-      )}
+      </header>
 
-      <ConfirmModal
-        open={Boolean(disconnectTarget)}
-        title={`Disconnect ${disconnectTarget?.name || "connector"}?`}
-        body="Stored credentials will be removed and scheduled syncs stopped. Existing graph entities remain intact."
-        confirmLabel="Disconnect"
-        busy={Boolean(disconnectTarget && busyId === `del:${disconnectTarget.id}`)}
-        onConfirm={confirmDisconnect}
-        onClose={() => setDisconnectTarget(null)}
-      />
-    </main>
+      {/* Hero Section — 2-Column Executive Bento */}
+      <section id="hero-graph" className="mx-auto max-w-6xl px-5 pb-14 pt-12 sm:px-8 sm:pt-16">
+        <div className="grid grid-cols-1 items-start gap-10 lg:grid-cols-12">
+          {/* Left Copy Column */}
+          <div className="lg:col-span-5 lg:pt-4">
+            <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11.5px] font-medium ${t.pill}`}>
+              <span className="h-1.5 w-1.5 rounded-full bg-[#14B8A6]" />
+              B-X Nexus · Operational Intelligence Platform
+            </div>
+
+            <h1 className={`mt-5 text-4xl font-bold tracking-tight sm:text-[46px] sm:leading-[1.08] ${t.textPrimary}`}>
+              Insight, connected.
+            </h1>
+            <p className={`mt-3 text-lg font-semibold leading-snug sm:text-[21px] ${t.textSecondary}`}>
+              Operational intelligence without the ERP rip-and-replace.
+            </p>
+            <p className={`mt-4 text-[14.5px] leading-relaxed ${t.textMuted}`}>
+              Unify Shopify, Stripe, HubSpot, Zoho CRM, QuickBooks, and Xero into a live deterministic
+              operational graph. Predict, simulate, and execute with zero migration downtime.
+            </p>
+
+            <div className="mt-7 flex flex-wrap items-center gap-3">
+              <Link
+                href="/signup"
+                className={`inline-flex items-center gap-2 rounded-lg px-5 py-2.5 text-[13.5px] font-semibold shadow-sm transition ${t.tealBtn}`}
+              >
+                Start Free Trial
+              </Link>
+              <a
+                href="#sandbox"
+                className={`inline-flex items-center gap-2 rounded-lg border px-5 py-2.5 text-[13.5px] font-semibold transition ${t.btnGhost}`}
+              >
+                Try Live Sandbox
+              </a>
+            </div>
+
+            <p className={`mt-4 text-[12px] ${t.textMuted}`}>
+              No ERP replacement required · 5-minute OAuth integration
+            </p>
+          </div>
+
+          {/* Right 3-Card Interactive Bento */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 lg:col-span-7">
+            {/* Left Tall Card: Live Business Graph */}
+            <div className={`rounded-2xl border p-4 sm:col-span-6 ${t.card}`}>
+              <div className="mb-3 flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <span className={`text-[11.5px] font-semibold ${t.textPrimary}`}>Business Graph</span>
+                </div>
+                <span className={`font-mono text-[10px] ${t.tealText}`}>LIVE ONTOLOGY</span>
+              </div>
+
+              <div className={`relative rounded-xl border p-3.5 ${t.cardInner}`}>
+                {/* Graph SVG Connectors */}
+                <svg
+                  viewBox="0 0 240 248"
+                  className="h-[248px] w-full"
+                  role="img"
+                  aria-label="Interactive operational business graph"
+                >
+                  <defs>
+                    <marker id="bxArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#14B8A6" />
+                    </marker>
+                  </defs>
+                  {/* Customer -> Order */}
+                  <path d="M 120 42 L 120 74" stroke="#14B8A6" strokeWidth="1.6" fill="none" markerEnd="url(#bxArrow)" />
+                  {/* Order -> Invoice */}
+                  <path d="M 100 108 C 72 118, 56 130, 56 146" stroke="#14B8A6" strokeWidth="1.6" fill="none" markerEnd="url(#bxArrow)" />
+                  {/* Order -> Product */}
+                  <path d="M 140 108 C 168 118, 184 130, 184 146" stroke="#14B8A6" strokeWidth="1.6" fill="none" markerEnd="url(#bxArrow)" />
+                  {/* Invoice -> Supplier */}
+                  <path d="M 56 184 C 56 206, 84 214, 100 218" stroke={dark ? "#475569" : "#94A3B8"} strokeWidth="1.4" strokeDasharray="3 3" fill="none" />
+                  {/* Product -> Supplier */}
+                  <path d="M 184 184 C 184 206, 156 214, 140 218" stroke="#14B8A6" strokeWidth="1.6" fill="none" markerEnd="url(#bxArrow)" />
+
+                  {/* Edge labels */}
+                  <text x="48" y="131" fontSize="8.5" fill={dark ? "#94A3B8" : "#64748B"} textAnchor="middle">Stripe Invoice</text>
+                  <text x="192" y="131" fontSize="8.5" fill={dark ? "#94A3B8" : "#64748B"} textAnchor="middle">Shopify Fulfill</text>
+                </svg>
+
+                {/* Interactive HTML Node Overlays */}
+                <button
+                  type="button"
+                  onClick={() => setActiveGraphNode("customer")}
+                  className={`absolute left-1/2 top-4 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11.5px] font-semibold transition ${
+                    activeGraphNode === "customer" ? t.nodeActive : t.nodeBg
+                  }`}
+                >
+                  <User size={13} className={t.tealText} /> Customer
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveGraphNode("order")}
+                  className={`absolute left-1/2 top-[88px] flex -translate-x-1/2 items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-[11.5px] font-semibold transition ${
+                    activeGraphNode === "order" ? t.nodeActive : t.nodeBg
+                  }`}
+                >
+                  <ShoppingCart size={13} className={t.tealText} /> Order
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveGraphNode("invoice")}
+                  className={`absolute left-3 top-[160px] flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                    activeGraphNode === "invoice" ? t.nodeActive : t.nodeBg
+                  }`}
+                >
+                  <Receipt size={12} className={t.tealText} /> Invoice
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveGraphNode("product")}
+                  className={`absolute right-3 top-[160px] flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                    activeGraphNode === "product" ? t.nodeActive : t.nodeBg
+                  }`}
+                >
+                  <Cube size={12} className={t.tealText} /> Product
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveGraphNode("supplier")}
+                  className={`absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-[11.5px] font-semibold transition ${
+                    activeGraphNode === "supplier" ? t.nodeActive : t.nodeBg
+                  }`}
+                >
+                  <Factory size={13} className={t.tealText} /> Supplier
+                </button>
+              </div>
+
+              <div className={`mt-2.5 flex items-center justify-between text-[11px] ${t.textMuted}`}>
+                <span>
+                  Selected: <strong className={t.textPrimary}>{activeGraphNode.toUpperCase()}</strong>
+                </span>
+                <span className={t.tealText}>
+                  {activeGraphNode === "supplier"
+                    ? `${delayDays}d delay → ${sim.affectedOrders} orders`
+                    : activeGraphNode === "invoice"
+                    ? "Stripe ↔ CRM synced"
+                    : "Cross-app lineage linked"}
+                </span>
+              </div>
+            </div>
+
+            {/* Right Stacked Cards: What-If Sandbox + AI Analyst */}
+            <div className="flex flex-col gap-4 sm:col-span-6">
+              {/* Top Right: What-If Simulation Sandbox */}
+              <div id="sandbox" className={`rounded-2xl border p-4 ${t.card}`}>
+                <div className="flex items-center justify-between">
+                  <span className={`text-[11.5px] font-semibold ${t.textPrimary}`}>What-If Simulation Sandbox</span>
+                  <span className={`font-mono text-[10px] ${t.tealText}`}>+{delayDays}d DELAY</span>
+                </div>
+                <p className={`mt-1 text-[11.5px] font-medium ${t.textSecondary}`}>
+                  Simulation: Q4 Supply Chain Shock
+                </p>
+
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  <div className={`rounded-lg border p-2 ${t.cardInner}`}>
+                    <div className={`text-[9.5px] ${t.textMuted}`}>Stockout Date</div>
+                    <div className={`mt-0.5 flex items-center gap-1 font-mono text-[12px] font-bold ${dark ? "text-amber-300" : "text-amber-700"}`}>
+                      <Warning size={11} weight="fill" /> {sim.stockoutLabel}
+                    </div>
+                  </div>
+                  <div className={`rounded-lg border p-2 ${t.cardInner}`}>
+                    <div className={`text-[9.5px] ${t.textMuted}`}>Affected Orders</div>
+                    <div className={`mt-0.5 font-mono text-[12.5px] font-bold ${t.textPrimary}`}>
+                      {sim.affectedOrders}
+                    </div>
+                  </div>
+                  <div className={`rounded-lg border p-2 ${t.cardInner}`}>
+                    <div className={`text-[9.5px] ${t.textMuted}`}>Margin Impact</div>
+                    <div className={`mt-0.5 font-mono text-[12px] font-bold ${dark ? "text-rose-400" : "text-rose-600"}`}>
+                      -{fmtUsd(sim.marginImpact)}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Interactive Sliders */}
+                <div className="mt-3 space-y-2">
+                  <label className="block">
+                    <div className={`flex justify-between text-[10.5px] ${t.textMuted}`}>
+                      <span>Supplier Delay</span>
+                      <span className={`font-mono font-semibold ${t.textPrimary}`}>{delayDays} days</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={21}
+                      value={delayDays}
+                      onChange={(e) => {
+                        setDelayDays(Number(e.target.value));
+                        setAiRan(false);
+                      }}
+                      className="mt-1 h-1.5 w-full cursor-pointer accent-[#0D9488]"
+                    />
+                  </label>
+                  <label className="block">
+                    <div className={`flex justify-between text-[10.5px] ${t.textMuted}`}>
+                      <span>Freight Cost Surge</span>
+                      <span className={`font-mono font-semibold ${t.textPrimary}`}>+{freightPct}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={30}
+                      value={freightPct}
+                      onChange={(e) => setFreightPct(Number(e.target.value))}
+                      className="mt-1 h-1.5 w-full cursor-pointer accent-[#0D9488]"
+                    />
+                  </label>
+                </div>
+
+                <div className={`mt-3 flex items-center justify-between rounded-lg border px-2.5 py-1.5 ${t.cardInner}`}>
+                  <span className={`text-[11px] font-medium ${t.textSecondary}`}>Approve Write-Back</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={writeBackApproved}
+                    onClick={() => setWriteBackApproved((v) => !v)}
+                    className={`relative h-5 w-9 rounded-full transition ${
+                      writeBackApproved ? "bg-[#0D9488]" : dark ? "bg-slate-700" : "bg-slate-300"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${
+                        writeBackApproved ? "left-[18px]" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* Bottom Right: AI Business Analyst */}
+              <div className={`rounded-2xl border p-4 ${t.card}`}>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Sparkle size={13} weight="fill" className={t.tealText} />
+                    <span className={`text-[11.5px] font-semibold ${t.textPrimary}`}>AI Business Analyst</span>
+                  </div>
+                  <span className={`font-mono text-[10px] ${t.textMuted}`}>GROUNDED LEDGER</span>
+                </div>
+
+                <div className={`mt-2.5 rounded-lg border p-2.5 text-[12px] leading-snug ${t.cardInner} ${t.textSecondary}`}>
+                  &ldquo;How will delaying Supplier #04 order by 14 days impact cash flow?&rdquo;
+                </div>
+
+                <div className="mt-2.5 flex items-center justify-between gap-2">
+                  <span className={`text-[11px] ${t.textMuted}`}>
+                    {aiRan
+                      ? `Simulated: ${sim.affectedOrders} orders · -${fmtUsd(sim.marginImpact)} margin`
+                      : "Deterministic engine preview"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDelayDays(14);
+                      setFreightPct(15);
+                      setActiveGraphNode("supplier");
+                      setAiRan(true);
+                    }}
+                    className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${t.tealBtn}`}
+                  >
+                    Run Simulation
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Native Zero-Code Connections Strip */}
+      <section className={`border-y py-8 ${t.sectionDivider} ${t.bandBg}`}>
+        <div className="mx-auto max-w-6xl px-5 sm:px-8">
+          <p className={`text-center text-[10.5px] font-semibold uppercase tracking-[0.18em] ${t.textMuted}`}>
+            Native Zero-Code Connections
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-x-9 gap-y-4">
+            {CONNECTORS.map((c) => (
+              <div key={c.name} className="flex items-center gap-2 opacity-80 transition hover:opacity-100">
+                <span className="h-2 w-2 rounded-full bg-[#0D9488]" />
+                <span className={`text-[15px] font-semibold tracking-tight ${t.textSecondary}`}>{c.name}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* 3-Column Visual Proof Bento */}
+      <section id="platform" className="mx-auto max-w-6xl px-5 py-16 sm:px-8">
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
+          {/* Card 1: Single-Source Financial Reconciliation */}
+          <div className={`flex flex-col justify-between rounded-2xl border p-5 ${t.card}`}>
+            <div>
+              <h2 className={`text-[15.5px] font-bold tracking-tight ${t.textPrimary}`}>
+                Single-Source Financial Reconciliation
+              </h2>
+              <p className={`mt-1.5 text-[12.5px] leading-relaxed ${t.textMuted}`}>
+                Auto-match Stripe invoices, Shopify orders, and CRM deals with zero double-counting or multi-currency drift.
+              </p>
+            </div>
+
+            <div className={`mt-5 rounded-xl border p-4 ${t.cardInner}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="space-y-2">
+                  {["Stripe", "Shopify", "Xero"].map((src) => (
+                    <div
+                      key={src}
+                      className={`flex items-center gap-2 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${t.nodeBg}`}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#14B8A6]" />
+                      {src}
+                    </div>
+                  ))}
+                </div>
+                <svg viewBox="0 0 64 90" className="h-[88px] w-14 shrink-0" aria-hidden="true">
+                  <path d="M 2 14 C 28 14, 34 45, 62 45" stroke="#14B8A6" strokeWidth="1.5" fill="none" />
+                  <path d="M 2 45 L 62 45" stroke="#14B8A6" strokeWidth="1.5" fill="none" />
+                  <path d="M 2 76 C 28 76, 34 45, 62 45" stroke="#14B8A6" strokeWidth="1.5" fill="none" />
+                </svg>
+                <div className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] font-semibold ${t.pill}`}>
+                  <CheckCircle size={14} weight="fill" /> 100% Reconciled
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Card 2: Deterministic What-If Sandbox Curve */}
+          <div className={`flex flex-col justify-between rounded-2xl border p-5 ${t.card}`}>
+            <div>
+              <h2 className={`text-[15.5px] font-bold tracking-tight ${t.textPrimary}`}>
+                Deterministic What-If Sandbox
+              </h2>
+              <p className={`mt-1.5 text-[12.5px] leading-relaxed ${t.textMuted}`}>
+                Non-destructive scenario modeling for supplier delays, freight spikes, and stockout dates—without editing live POs.
+              </p>
+            </div>
+
+            <div className={`mt-5 rounded-xl border p-3.5 ${t.cardInner}`}>
+              <div className="mb-1 flex items-center justify-between text-[10px]">
+                <span className={t.textMuted}>14-Day Margin Trajectory</span>
+                <span className={`font-mono font-semibold ${t.tealText}`}>Baseline vs +{delayDays}d</span>
+              </div>
+              <svg viewBox="0 0 280 102" className="h-[96px] w-full" role="img" aria-label="Deterministic simulation curve">
+                {[22, 46, 70, 94].map((y) => (
+                  <line key={y} x1="8" y1={y} x2="272" y2={y} stroke={dark ? "#1E293B" : "#E2E8F0"} strokeWidth="1" />
+                ))}
+                <path d={curvePaths.band} fill="#0D9488" fillOpacity={dark ? "0.22" : "0.14"} />
+                <path d={curvePaths.baseline} stroke="#14B8A6" strokeWidth="2" fill="none" />
+                <path d={curvePaths.shocked} stroke={dark ? "#5EEAD4" : "#0F766E"} strokeWidth="2" strokeDasharray="4 3" fill="none" />
+              </svg>
+            </div>
+          </div>
+
+          {/* Card 3: Approval-Gated Write-Backs */}
+          <div className={`flex flex-col justify-between rounded-2xl border p-5 ${t.card}`}>
+            <div>
+              <h2 className={`text-[15.5px] font-bold tracking-tight ${t.textPrimary}`}>
+                Approval-Gated Write-Backs
+              </h2>
+              <p className={`mt-1.5 text-[12.5px] leading-relaxed ${t.textMuted}`}>
+                Turn AI recommendations into audited actions with multi-role approval gates before touching Stripe, HubSpot, or Zoho.
+              </p>
+            </div>
+
+            <div className={`mt-5 space-y-2 rounded-xl border p-3.5 ${t.cardInner}`}>
+              <div className={`flex items-center justify-between rounded-lg border px-3 py-2 text-[11.5px] ${t.nodeBg}`}>
+                <span className="font-medium">Finance Lead</span>
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${t.pill}`}>Approved</span>
+              </div>
+              <div className={`flex items-center justify-between rounded-lg border px-3 py-2 text-[11.5px] ${t.nodeBg}`}>
+                <span className="font-medium">Operations</span>
+                <button
+                  type="button"
+                  onClick={() => setOpsApproved((v) => !v)}
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                    opsApproved
+                      ? t.pill
+                      : dark
+                      ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                      : "bg-amber-50 text-amber-700 border border-amber-200"
+                  }`}
+                >
+                  {opsApproved ? "Approved" : "Pending · Click"}
+                </button>
+              </div>
+              <Link
+                href="/signup"
+                className={`block w-full rounded-lg border py-1.5 text-center text-[11px] font-semibold transition ${
+                  opsApproved ? t.tealBtn + " border-transparent" : t.btnGhost
+                }`}
+              >
+                {opsApproved ? "Ready: Execute Write-Back to Stripe & Zoho" : "Execute Write-Back to QuickBooks & Shopify"}
+              </Link>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Why B-X Nexus vs ERPs Comparison */}
+      <section id="compare" className={`border-t py-14 ${t.sectionDivider}`}>
+        <div className="mx-auto max-w-6xl px-5 sm:px-8">
+          <div className="max-w-2xl">
+            <p className={`text-[11px] font-semibold uppercase tracking-[0.16em] ${t.tealText}`}>
+              Built to sit above your ERP
+            </p>
+            <h2 className={`mt-2 text-2xl font-bold tracking-tight sm:text-3xl ${t.textPrimary}`}>
+              How B-X Nexus handles What-If simulations vs. legacy ERPs
+            </h2>
+          </div>
+
+          <div className={`mt-7 overflow-x-auto rounded-2xl border ${t.card}`}>
+            <table className="w-full min-w-[680px] text-left text-[12.5px]">
+              <thead>
+                <tr className={`border-b text-[11px] font-semibold uppercase tracking-wider ${t.tableHeader} ${t.tableRow}`}>
+                  <th className="px-4 py-3">Platform</th>
+                  <th className="px-4 py-3">Non-Destructive Sandbox</th>
+                  <th className="px-4 py-3">Exact Orders & Stockout Dates</th>
+                  <th className="px-4 py-3">Exact $ Margin Hit</th>
+                  <th className="px-4 py-3">Time to Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ERP_COMPARE.map((row) => (
+                  <tr
+                    key={row.name}
+                    className={`border-b last:border-b-0 ${t.tableRow} ${
+                      row.highlight ? (dark ? "bg-[#0D9488]/10" : "bg-[#F0FDFA]/80") : ""
+                    }`}
+                  >
+                    <td className={`px-4 py-3 font-semibold ${row.highlight ? t.tealText : t.textPrimary}`}>
+                      {row.name}
+                    </td>
+                    <td className={`px-4 py-3 ${row.highlight ? "font-semibold " + t.textPrimary : t.textSecondary}`}>
+                      {row.sandbox}
+                    </td>
+                    <td className={`px-4 py-3 ${t.textSecondary}`}>{row.stockout}</td>
+                    <td className={`px-4 py-3 ${row.highlight ? "font-semibold " + t.tealText : t.textSecondary}`}>
+                      {row.margin}
+                    </td>
+                    <td className={`px-4 py-3 ${t.textMuted}`}>{row.setup}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      {/* Predictable Plans Pricing Section */}
+      <section id="pricing" className={`border-t py-16 ${t.sectionDivider}`}>
+        <div className="mx-auto max-w-6xl px-5 sm:px-8">
+          <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
+            {/* Left Heading */}
+            <div className="lg:col-span-3 lg:pt-4">
+              <h2 className={`text-2xl font-bold leading-tight tracking-tight sm:text-[26px] ${t.textPrimary}`}>
+                Predictable plans for growing enterprises
+              </h2>
+              <p className={`mt-3 text-[13px] leading-relaxed ${t.textMuted}`}>
+                Start free on your real data. Upgrade anytime via Cashfree (UPI AutoPay, eNACH &amp; Cards) with zero lock-in.
+              </p>
+            </div>
+
+            {/* Right 3 Pricing Cards */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3 lg:col-span-9">
+              {PLANS.map((plan) => (
+                <div
+                  key={plan.key}
+                  className={`flex flex-col justify-between rounded-2xl border p-5 ${
+                    plan.popular ? t.popularCard : t.card
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className={`text-[15px] font-bold ${t.textPrimary}`}>{plan.name}</h3>
+                      {plan.popular && (
+                        <span className="rounded-full bg-[#0D9488] px-2.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-white">
+                          Most Popular
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-3 flex items-baseline gap-1">
+                      <span className={`text-3xl font-bold tracking-tight ${t.textPrimary}`}>{plan.priceInr}</span>
+                      {plan.key !== "starter" && (
+                        <span className={`text-[12px] font-medium ${t.textMuted}`}>/mo</span>
+                      )}
+                    </div>
+                    <p className={`mt-1 text-[11px] ${t.textMuted}`}>{plan.priceSub}</p>
+                    <p className={`mt-3 text-[12px] leading-relaxed ${t.textSecondary}`}>{plan.tagline}</p>
+
+                    <ul className="mt-4 space-y-2">
+                      {plan.features.map((f) => (
+                        <li key={f} className={`flex items-start gap-2 text-[12px] ${t.textSecondary}`}>
+                          <Check size={14} weight="bold" className={`mt-0.5 shrink-0 ${t.tealText}`} />
+                          <span>{f}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <Link
+                    href={plan.href}
+                    className={`mt-6 block w-full rounded-lg border py-2.5 text-center text-[12.5px] font-semibold transition ${
+                      plan.popular ? t.tealBtn + " border-transparent" : t.btnGhost
+                    }`}
+                  >
+                    {plan.cta}
+                  </Link>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Footer */}
+      <footer className={`border-t py-8 ${t.sectionDivider}`}>
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-5 text-[12px] sm:flex-row sm:px-8">
+          <div className="flex items-center gap-2">
+            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[#0D9488] p-0.5 text-white">
+              <BrandLogo className="h-4 w-4" />
+            </div>
+            <span className={`font-semibold ${t.textPrimary}`}>B-X Nexus</span>
+            <span className={t.textMuted}>· Insight, connected.</span>
+          </div>
+          <div className={`flex items-center gap-5 ${t.textMuted}`}>
+            <Link href="/privacy" className="hover:text-[#0D9488]">Privacy Policy</Link>
+            <Link href="/terms" className="hover:text-[#0D9488]">Terms &amp; Refunds</Link>
+            <Link href="/login" className="hover:text-[#0D9488]">Sign In</Link>
+            <Link href="/signup" className="hover:text-[#0D9488]">Start Free</Link>
+          </div>
+        </div>
+      </footer>
+    </div>
   );
 }

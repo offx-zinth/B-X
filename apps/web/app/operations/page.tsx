@@ -36,6 +36,7 @@ export default function OperationsPage() {
   const { session, loading } = useAuth();
   const [feed, setFeed] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
+  const [assignees, setAssignees] = useState<{ id: string; email: string; role: string }[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [priority, setPriority] = useState("medium");
@@ -52,12 +53,14 @@ export default function OperationsPage() {
   async function load() {
     setErr("");
     try {
-      const [fRes, tRes] = await Promise.all([
+      const [fRes, tRes, aRes] = await Promise.all([
         apiFetch("/operations/feed?limit=40"),
         apiFetch("/operations/tasks"),
+        apiFetch("/operations/assignees"),
       ]);
       if (fRes.ok) setFeed(await fRes.json());
       if (tRes.ok) setTasks(await tRes.json());
+      if (aRes.ok) setAssignees(await aRes.json());
       setLoaded(true);
     } catch (e: any) {
       setErr(e?.message || "Failed to load operations");
@@ -258,7 +261,16 @@ export default function OperationsPage() {
             </label>
             <label className="block text-[12px] font-semibold text-[#1E293B]">
               Assignee
-              <input value={assignee} onChange={e => setAssignee(e.target.value)} placeholder="ops@company.com" className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-3 py-2 text-[13px] text-[#1E293B]" />
+              {assignees.length > 0 ? (
+                <select value={assignee} onChange={e => setAssignee(e.target.value)} className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-3 py-2 text-[13px] text-[#1E293B]">
+                  <option value="">Unassigned</option>
+                  {assignees.map(m => (
+                    <option key={m.id} value={m.email}>{m.email} ({m.role})</option>
+                  ))}
+                </select>
+              ) : (
+                <input value={assignee} onChange={e => setAssignee(e.target.value)} placeholder="ops@company.com" className="mt-1 w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-3 py-2 text-[13px] text-[#1E293B]" />
+              )}
             </label>
           </div>
           <label className="block text-[12px] font-semibold text-[#1E293B]">

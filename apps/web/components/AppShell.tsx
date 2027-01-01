@@ -4,7 +4,9 @@ import { usePathname, useRouter } from "next/navigation";
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowsLeftRight,
+  CaretUpDown,
   ChartBar,
+  Check,
   CheckSquareOffset,
   Database,
   FileText,
@@ -17,6 +19,7 @@ import {
   ListChecks,
   MagnifyingGlass,
   Play,
+  Plus,
   Robot,
   ShareNetwork,
   SidebarSimple,
@@ -26,6 +29,7 @@ import {
 } from "@phosphor-icons/react";
 import { useAuth } from "../lib/auth";
 import { apiFetch } from "../lib/api";
+import { formatRelativeSync } from "../lib/executive";
 import { roleTone } from "../lib/permissions";
 import { invalidate, query } from "../lib/query";
 import BrandLogo from "./BrandLogo";
@@ -80,14 +84,14 @@ const SECTIONS: { label: string; items: NavItem[] }[] = [
 ];
 
 const ALL_ITEMS = SECTIONS.flatMap(s => s.items);
-const AUTH_PATHS = new Set(["/login", "/signup"]);
+const AUTH_PATHS = new Set(["/", "/login", "/signup", "/onboarding", "/privacy", "/terms"]);
 
 type DashStatus = { graph_status?: string; data_freshness?: any; business_state?: any } | null;
 
 export default function AppShell({ children }: { children: ReactNode }) {
   const path = usePathname();
   const router = useRouter();
-  const { session, loading, logout } = useAuth();
+  const { session, loading, logout, switchOrg } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -96,6 +100,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const [st, setSt] = useState<DashStatus>(null);
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [entities, setEntities] = useState<{ id: string; name: string; type: string }[]>([]);
+  const [workspaces, setWorkspaces] = useState<{ tenant_id: string; name: string; role: string; active: boolean }[]>([]);
+  const [wsOpen, setWsOpen] = useState(false);
+  const [newOrgName, setNewOrgName] = useState("");
+  const [creatingOrg, setCreatingOrg] = useState(false);
 
   const isAuthPage = AUTH_PATHS.has(path);
 
@@ -115,7 +123,33 @@ export default function AppShell({ children }: { children: ReactNode }) {
       .then(r => (r.ok ? r.json() : []))
       .then(list => { if (Array.isArray(list)) setPendingApprovals(list.length); })
       .catch(() => null);
+
+    apiFetch("/auth/workspaces")
+      .then(r => (r.ok ? r.json() : []))
+      .then(list => { if (Array.isArray(list)) setWorkspaces(list); })
+      .catch(() => null);
   }, [session, isAuthPage]);
+
+  async function handleCreateOrg(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newOrgName.trim() || creatingOrg) return;
+    setCreatingOrg(true);
+    try {
+      const r = await apiFetch("/auth/workspaces", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ org: newOrgName.trim() }),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        setNewOrgName("");
+        setWsOpen(false);
+        await switchOrg(j.tenant_id);
+      }
+    } finally {
+      setCreatingOrg(false);
+    }
+  }
 
   useEffect(() => {
     loadShellStatus(false);
@@ -156,7 +190,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const currentItem = ALL_ITEMS.find(i => path === i.href || (i.href === "/data-sources" && path === "/"));
+  const currentItem = ALL_ITEMS.find(i => path === i.href);
   const ql = cmdQuery.trim().toLowerCase();
   const cmdRoutes = useMemo(
     () => ALL_ITEMS.filter(i => !ql || `${i.label} ${i.group}`.toLowerCase().includes(ql)),
@@ -204,28 +238,35 @@ export default function AppShell({ children }: { children: ReactNode }) {
     return <div className="min-h-[100dvh] bg-[#F8F7F4]">{children}</div>;
   }
 
-  const ver = st?.data_freshness?.graph_version ?? 0;
   const gs = st?.graph_status;
+  const connectedCount = st?.business_state?.connected_systems ?? st?.data_freshness?.connected_systems ?? 0;
+  const syncLabel = formatRelativeSync(st?.data_freshness?.last_observed);
   const dot = gs === "live" ? "bg-[#0D9488]" : gs === "stale" ? "bg-amber-500" : "bg-slate-400";
   const initials = (session?.email || "BX").slice(0, 2).toUpperCase();
   const fullBleed = path === "/workspace";
 
   const sidebarContent = (isCollapsed: boolean) => (
     <>
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800 px-3">
-        <Link href="/dashboard" className="flex min-w-0 items-center gap-2.5">
+      <div className="relative flex h-12 shrink-0 items-center justify-between border-b border-slate-800 px-3">
+        <button
+          type="button"
+          onClick={() => !isCollapsed && setWsOpen(o => !o)}
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+          title="Switch or create organization workspace"
+        >
           <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-[#0D9488] text-white">
             <BrandLogo className="h-[18px] w-[18px]" />
           </span>
           {!isCollapsed && (
-            <div className="min-w-0 leading-none">
+            <div className="min-w-0 flex-1 leading-none">
               <p className="truncate font-display text-[13.5px] font-semibold tracking-tight text-white">B-X Nexus</p>
-              <p className="mt-0.5 truncate font-mono text-[9.5px] text-teal-300/80">
-                {session?.org || "Workspace"}
+              <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[9.5px] text-teal-300/80">
+                <span className="truncate">{session?.org || "Workspace"}</span>
+                <CaretUpDown size={10} className="shrink-0 text-slate-400" />
               </p>
             </div>
           )}
-        </Link>
+        </button>
         {!isCollapsed && (
           <button
             type="button"
@@ -236,6 +277,45 @@ export default function AppShell({ children }: { children: ReactNode }) {
           >
             <SidebarSimple size={15} />
           </button>
+        )}
+        {wsOpen && !isCollapsed && (
+          <div className="absolute left-2 right-2 top-12 z-50 rounded-lg border border-slate-700 bg-[#0F172A] p-2 shadow-2xl">
+            <p className="px-2 pb-1 font-mono text-[9.5px] uppercase tracking-[0.12em] text-slate-400">Organizations</p>
+            <div className="max-h-40 space-y-0.5 overflow-y-auto">
+              {workspaces.map(w => (
+                <button
+                  key={w.tenant_id}
+                  type="button"
+                  onClick={async () => {
+                    setWsOpen(false);
+                    if (!w.active) await switchOrg(w.tenant_id);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[12px] ${
+                    w.active ? "bg-[#0D9488]/20 text-white" : "text-slate-300 hover:bg-slate-800"
+                  }`}
+                >
+                  <span className="truncate font-medium">{w.name}</span>
+                  {w.active ? <Check size={12} className="shrink-0 text-[#14B8A6]" /> : <span className="font-mono text-[9.5px] text-slate-400">{w.role}</span>}
+                </button>
+              ))}
+            </div>
+            <form onSubmit={handleCreateOrg} className="mt-2 flex gap-1 border-t border-slate-800 pt-2">
+              <input
+                value={newOrgName}
+                onChange={e => setNewOrgName(e.target.value)}
+                placeholder="New org name…"
+                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-white outline-none focus:border-[#0D9488]"
+              />
+              <button
+                type="submit"
+                disabled={creatingOrg || !newOrgName.trim()}
+                className="inline-flex items-center rounded bg-[#0D9488] px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-40"
+                title="Create new organization"
+              >
+                <Plus size={12} weight="bold" />
+              </button>
+            </form>
+          </div>
         )}
       </div>
 
@@ -261,7 +341,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             )}
             <div className="space-y-0.5">
               {sec.items.map(item => {
-                const active = path === item.href || (item.href === "/data-sources" && path === "/");
+                const active = path === item.href;
                 const Icon = item.icon;
                 const showCount = item.badgeKey === "approvals" && pendingApprovals > 0;
                 return (
@@ -394,13 +474,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
                 </Badge>
               </Link>
             )}
-            <span
-              title={`Graph v${ver} · ${st?.business_state?.nodes ?? 0} objects · ${st?.business_state?.edges ?? 0} links`}
-              className="flex items-center gap-1.5 rounded border border-slate-200 bg-[#F8F7F4] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[#475569]"
+            <Link
+              href="/data-sources"
+              title={`${connectedCount} connected ${connectedCount === 1 ? "app" : "apps"} · ${st?.business_state?.nodes ?? 0} tracked business records · ${syncLabel}`}
+              className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-[#F8F7F4] px-2.5 py-0.5 text-[11px] font-medium text-[#475569] transition-colors hover:border-teal-300 hover:text-[#1E293B]"
             >
               <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
-              v{ver} · {st?.business_state?.nodes ?? 0}n
-            </span>
+              {gs === "stale" ? "Sync needed" : connectedCount > 0 ? `Live · ${connectedCount} ${connectedCount === 1 ? "app" : "apps"}` : "Live"}
+            </Link>
             {session && <Badge tone={roleTone(session.role)}>{session.role}</Badge>}
           </div>
         </header>

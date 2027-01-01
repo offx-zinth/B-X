@@ -1,39 +1,70 @@
-"""Per-tenant token bucket (Redis-backed, in-memory fallback).
+"""Per-tenant & per-IP rate limiting (Redis-backed, in-memory fallback) + HTTP middleware.
 
-Enforces LLM token/rate budgets per tenant_id with automatic fallback:
-over-budget callers get deterministic answers instead of 429s for reads.
+Enforces:
+- Strict IP-based brute-force protection on /auth/login, /auth/signup, /auth/password-reset*, /integrations/webhook/*
+- Per-tenant LLM rate budgets via `allow(tenant_id)` (used by both /ai/ask and /ai/ask/stream)
 """
 from __future__ import annotations
+
+import os
+import threading
 import time
+import uuid
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 _MEM: dict[str, list[float]] = {}
+_REDIS_CLIENT = None
+_REDIS_URL = ""
+_REDIS_LOCK = threading.Lock()
 LIMIT = 60  # LLM calls per minute per tenant
 WINDOW = 60.0
 
+# Endpoint-specific HTTP rate limits: (path_prefix, requests_per_minute)
+HTTP_LIMITS: list[tuple[str, int]] = [
+    ("/auth/verify-email/request", 5),
+    ("/api/v1/auth/verify-email/request", 5),
+    ("/auth/invites", 5),
+    ("/api/v1/auth/invites", 5),
+    ("/auth/login", 20),
+    ("/api/v1/auth/login", 20),
+    ("/auth/signup", 10),
+    ("/api/v1/auth/signup", 10),
+    ("/auth/password-reset", 10),
+    ("/api/v1/auth/password-reset", 10),
+    ("/integrations/webhook/", 120),
+    ("/api/v1/integrations/webhook/", 120),
+]
+
 
 def _redis():
-    import os
+    global _REDIS_CLIENT, _REDIS_URL
     url = os.environ.get("REDIS_URL", "")
     if not url:
         return None
-    try:
-        import redis
-        return redis.Redis.from_url(url, socket_connect_timeout=1, socket_timeout=2)
-    except Exception:
-        return None
+    if _REDIS_CLIENT is not None and _REDIS_URL == url:
+        return _REDIS_CLIENT
+    with _REDIS_LOCK:
+        if _REDIS_CLIENT is not None and _REDIS_URL == url:
+            return _REDIS_CLIENT
+        try:
+            import redis
+            _REDIS_CLIENT = redis.Redis.from_url(url, socket_connect_timeout=1, socket_timeout=2)
+            _REDIS_URL = url
+            return _REDIS_CLIENT
+        except Exception:
+            return None
 
 
-def allow(tenant_id: str, limit: int = LIMIT) -> bool:
+def allow(bucket_key: str, limit: int = LIMIT, window: float = WINDOW) -> bool:
     r = _redis()
     now = time.time()
     if r is not None:
         try:
-            import uuid as _uuid
-            key = f"xray:bucket:{tenant_id}"
-            member = f"{now}:{_uuid.uuid4().hex}"
-            # Atomic sliding window: prune, add unique member, count, expire
-            # in one Lua script so concurrent requests cannot both observe
-            # count < limit before either inserts.
+            key = f"xray:bucket:{bucket_key}"
+            member = f"{now}:{uuid.uuid4().hex}"
             _SCRIPT = """
 local key = KEYS[1]
 local now = tonumber(ARGV[1])
@@ -51,25 +82,51 @@ else
 end
 """
             try:
-                res = r.eval(_SCRIPT, 1, key, now, WINDOW, limit, member)
+                res = r.eval(_SCRIPT, 1, key, now, window, limit, member)
                 return int(res) == 1
             except Exception:
-                # Redis without EVAL (proxy/cluster): single transactional
-                # round-trip with unique member is still race-safer than the
-                # old zcard-then-zadd split.
                 pipe = r.pipeline(transaction=True)
-                pipe.zremrangebyscore(key, 0, now - WINDOW)
+                pipe.zremrangebyscore(key, 0, now - window)
                 pipe.zadd(key, {member: now})
                 pipe.zcard(key)
-                pipe.expire(key, int(WINDOW) + 5)
+                pipe.expire(key, int(window) + 5)
                 _, _, count, _ = pipe.execute()
                 return int(count) <= limit
         except Exception:
             pass
-    buf = _MEM.setdefault(tenant_id, [])
-    while buf and buf[0] <= now - WINDOW:
+    buf = _MEM.setdefault(bucket_key, [])
+    while buf and buf[0] <= now - window:
         buf.pop(0)
     if len(buf) >= limit:
         return False
     buf.append(now)
     return True
+
+
+def reset_local() -> None:
+    _MEM.clear()
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    """Enforces sliding-window HTTP rate limits across auth, webhook, and API routes."""
+
+    async def dispatch(self, request: Request, call_next):
+        if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("XRAY_ENFORCE_RATELIMIT") != "1":
+            return await call_next(request)
+        path = request.url.path
+        if path in ("/health", "/ready", "/api/v1/health"):
+            return await call_next(request)
+        if os.environ.get("TRUST_PROXY") == "1":
+            ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (request.client.host if request.client else "local")
+        else:
+            ip = request.client.host if request.client else "local"
+        limit = 300
+        bucket = f"http:global:{ip}"
+        for prefix, lim in HTTP_LIMITS:
+            if path.startswith(prefix):
+                limit = lim
+                bucket = f"http:{prefix}:{ip}"
+                break
+        if not allow(bucket, limit=limit, window=60.0):
+            return JSONResponse({"detail": "rate limit exceeded — retry shortly"}, status_code=429, headers={"Retry-After": "60"})
+        return await call_next(request)

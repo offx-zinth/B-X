@@ -25,15 +25,49 @@ class Settings(BaseSettings):
     NEO4J_USER: str = "neo4j"
     NEO4J_PASSWORD: str = "xraypass"
 
-    # --- auth ---
+    # --- auth & secrets ---
     JWT_SECRET: str = "dev-secret-change-me"
     JWT_ALG: str = "HS256"
     JWT_PRIVATE_KEY: str = ""
     JWT_PUBLIC_KEY: str = ""
-    JWT_ACCESS_MINUTES: int = 15
+    JWT_ACCESS_MINUTES: int = 30
     JWT_REFRESH_DAYS: int = 7
     COOKIE_SECURE: bool = False
     COOKIE_DOMAIN: str = ""
+    SECRET_ENCRYPTION_KEY: str = ""
+    METRICS_TOKEN: str = ""
+    ALLOW_LOCAL_CONNECTORS: bool = False
+    APP_URL: str = "http://localhost:3000"
+
+    # --- platform-owned 1-click OAuth apps (zero customer API-key hunting) ---
+    COMPOSIO_API_KEY: str = ""
+    OAUTH_REDIRECT_BASE_URL: str = ""
+    OAUTH_SHOPIFY_CLIENT_ID: str = ""
+    OAUTH_SHOPIFY_CLIENT_SECRET: str = ""
+    OAUTH_STRIPE_CLIENT_ID: str = ""
+    OAUTH_STRIPE_CLIENT_SECRET: str = ""
+    OAUTH_HUBSPOT_CLIENT_ID: str = ""
+    OAUTH_HUBSPOT_CLIENT_SECRET: str = ""
+    OAUTH_ZOHO_CLIENT_ID: str = ""
+    OAUTH_ZOHO_CLIENT_SECRET: str = ""
+    OAUTH_QUICKBOOKS_CLIENT_ID: str = ""
+    OAUTH_QUICKBOOKS_CLIENT_SECRET: str = ""
+    OAUTH_XERO_CLIENT_ID: str = ""
+    OAUTH_XERO_CLIENT_SECRET: str = ""
+
+    # --- Cashfree Subscriptions billing (UPI AutoPay · eNACH · Cards) ---
+    CASHFREE_CLIENT_ID: str = ""
+    CASHFREE_CLIENT_SECRET: str = ""
+    CASHFREE_ENV: str = "sandbox"
+    CASHFREE_API_VERSION: str = "2025-01-01"
+
+    # --- Transactional Email (Resend API or SMTP) ---
+    RESEND_API_KEY: str = ""
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    EMAIL_FROM: str = "B-X Nexus <no-reply@bxnexus.com>"
 
     # --- ingest hardening / object storage ---
     # CLAMAV_HOST unset -> scan_malware() fails open (dev/test).
@@ -87,6 +121,10 @@ class Settings(BaseSettings):
 
         if not self.COOKIE_SECURE:
             raise RuntimeError("Production requires COOKIE_SECURE=true.")
+        if not self.SECRET_ENCRYPTION_KEY or len(self.SECRET_ENCRYPTION_KEY.encode()) < 32:
+            raise RuntimeError("Production requires an independent SECRET_ENCRYPTION_KEY of at least 32 bytes.")
+        if self.SECRET_ENCRYPTION_KEY == self.JWT_SECRET:
+            raise RuntimeError("SECRET_ENCRYPTION_KEY must be independent from JWT_SECRET.")
         origins = [urlsplit(origin.strip()) for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
         if not origins or any(
             origin.scheme != "https"
@@ -95,6 +133,13 @@ class Settings(BaseSettings):
             for origin in origins
         ):
             raise RuntimeError("Production ALLOWED_ORIGINS must contain only HTTPS origins.")
+        app_url = urlsplit(self.APP_URL)
+        if (
+            app_url.scheme != "https"
+            or not app_url.hostname
+            or app_url.hostname in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise RuntimeError("Production APP_URL must be a non-localhost HTTPS URL.")
         database = urlsplit(self.DATABASE_URL)
         if not database.hostname or database.username in {"xray", "postgres", "root"}:
             raise RuntimeError("Production requires DATABASE_URL using a configured non-superuser role.")

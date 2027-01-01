@@ -34,7 +34,15 @@ def _to_gemini_contents(messages: list[dict]):
     out = []
     for m in messages or []:
         role = m.get("role", "user")
+        if role == "tool":
+            text = f"Tool {m.get('name', 'tool')} result: {m.get('content', '')}"
+            out.append(types.Content(role="user", parts=[types.Part(text=text)]))
+            continue
         text = m.get("content", "")
+        if not text and m.get("tool_calls"):
+            text = "Calling tools: " + ", ".join(
+                str((tc.get("function") or {}).get("name", "tool")) for tc in (m.get("tool_calls") or [])
+            )
         if not isinstance(text, str):
             text = str(text)
         out.append(types.Content(role="model" if role == "assistant" else "user",

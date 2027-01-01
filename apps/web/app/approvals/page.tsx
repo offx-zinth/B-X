@@ -4,16 +4,19 @@ import Link from "next/link";
 import { apiFetch, emitShellRefresh, formatDate, humanize } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
 import { can } from "../../lib/permissions";
-import { Badge, Btn, Card, EmptyState, ErrorNote, PageHeader, SectionTitle, Skeleton } from "../../components/ui";
+import { Badge, Btn, Card, EmptyState, ErrorNote, PageHeader, SectionTitle, Skeleton, SuccessNote } from "../../components/ui";
 
 export default function ApprovalsPage() {
   const { session, loading } = useAuth();
   const [statusTab, setStatusTab] = useState<"pending" | "approved" | "rejected">("pending");
   const [items, setItems] = useState<any[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [busyId, setBusyId] = useState("");
+  const [notice, setNotice] = useState("");
   const [err, setErr] = useState("");
 
   const canApproveWorkflow = can(session?.role, "workflow.approve");
+  const canExecuteWorkflow = can(session?.role, "workflow.execute");
   const canApproveFormula = can(session?.role, "formula.approve");
 
   async function load(st = statusTab) {
@@ -32,30 +35,57 @@ export default function ApprovalsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, session, statusTab]);
 
-  async function decide(item: any, action: "approve" | "reject") {
+  async function decide(item: any, action: "approve" | "reject" | "approve_and_execute" | "execute") {
     setErr("");
+    setNotice("");
+    setBusyId(item.id);
     try {
-      const url =
-        item.kind === "formula"
-          ? `/formulas/${encodeURIComponent(item.id)}/${action}`
-          : `/operations/workflows/${encodeURIComponent(item.id)}/transition`;
-      const opts: RequestInit =
-        item.kind === "formula"
-          ? { method: "POST" }
-          : {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action }),
-            };
-      const r = await apiFetch(url, opts);
-      if (!r.ok) {
+      if (item.kind === "formula") {
+        const r = await apiFetch(`/formulas/${encodeURIComponent(item.id)}/${action === "reject" ? "reject" : "approve"}`, { method: "POST" });
+        if (!r.ok) {
+          const j = await r.json().catch(() => ({}));
+          throw new Error(j.detail || `Failed to ${action}`);
+        }
+        setNotice(`Formula ${action === "reject" ? "rejected" : "approved"}.`);
+      } else if (action === "approve_and_execute") {
+        const r1 = await apiFetch(`/operations/workflows/${encodeURIComponent(item.id)}/transition`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        });
+        if (!r1.ok) {
+          const j = await r1.json().catch(() => ({}));
+          throw new Error(j.detail || "Approval failed");
+        }
+        const r2 = await apiFetch(`/operations/workflows/${encodeURIComponent(item.id)}/transition`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "execute" }),
+        });
+        const j2 = await r2.json().catch(() => ({}));
+        if (!r2.ok) throw new Error(j2.detail || "Execution failed");
+        const eff = j2?.execution_result?.effects?.join(" · ") || "Workflow executed.";
+        setNotice(`Approved & Executed: ${eff}`);
+      } else {
+        const r = await apiFetch(`/operations/workflows/${encodeURIComponent(item.id)}/transition`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        });
         const j = await r.json().catch(() => ({}));
-        throw new Error(j.detail || `Failed to ${action}`);
+        if (!r.ok) throw new Error(j.detail || `Failed to ${action}`);
+        if (action === "execute" && j?.execution_result?.effects?.length) {
+          setNotice(`Executed: ${j.execution_result.effects.join(" · ")}`);
+        } else {
+          setNotice(`Workflow ${humanize(j.status || action)}.`);
+        }
       }
       emitShellRefresh();
       await load(statusTab);
     } catch (e: any) {
       setErr(e?.message || "Action failed");
+    } finally {
+      setBusyId("");
     }
   }
 
@@ -84,6 +114,7 @@ export default function ApprovalsPage() {
       />
 
       {err && <ErrorNote msg={err} />}
+      {notice && <SuccessNote msg={notice} />}
 
       {!loading && !session ? (
         <EmptyState
@@ -105,6 +136,8 @@ export default function ApprovalsPage() {
           <div className="mt-3 divide-y divide-slate-100">
             {items.map((item: any) => {
               const allowed = item.kind === "formula" ? canApproveFormula : canApproveWorkflow;
+              const targetApp = item.payload?.payload?.target_app;
+              const execRes = item.payload?.execution_result;
               return (
                 <div key={`${item.kind}-${item.id}`} className="flex flex-wrap items-center justify-between gap-4 py-3.5">
                   <div className="min-w-0 max-w-2xl flex-1">
@@ -113,11 +146,20 @@ export default function ApprovalsPage() {
                       <Badge tone={item.status === "approved" || item.status === "executed" ? "good" : item.status === "rejected" ? "bad" : "neutral"}>
                         {humanize(item.status)}
                       </Badge>
+                      {targetApp && <Badge tone="good">{humanize(targetApp)} Write-Back</Badge>}
                       <p className="text-[13.5px] font-semibold text-[#1E293B]">{item.title || item.id}</p>
                     </div>
                     {item.summary && (
                       <p className={`mt-1 text-[12.5px] text-[#475569] ${item.kind === "formula" ? "font-mono text-[#0F766E]" : ""}`}>
                         {item.summary}
+                      </p>
+                    )}
+                    {item.payload?.expected_impact && (
+                      <p className="mt-1 text-[11.5px] font-medium text-[#0F766E]">Expected impact: {item.payload.expected_impact}</p>
+                    )}
+                    {execRes?.effects?.length > 0 && (
+                      <p className="mt-1.5 rounded border border-teal-200 bg-[#F0FDFA] px-2.5 py-1 text-[11.5px] text-[#0F766E]">
+                        Delivery receipt: {execRes.effects.join(" · ")}
                       </p>
                     )}
                     <p className="tnum mt-1 font-mono text-[10.5px] text-slate-400">
@@ -126,13 +168,23 @@ export default function ApprovalsPage() {
                   </div>
                   {statusTab === "pending" && (
                     allowed ? (
-                      <div className="flex shrink-0 gap-2">
-                        <Btn onClick={() => decide(item, "approve")}>Approve</Btn>
-                        <Btn variant="danger" onClick={() => decide(item, "reject")}>Reject</Btn>
+                      <div className="flex shrink-0 flex-wrap gap-2">
+                        {item.kind === "workflow" && canExecuteWorkflow && (
+                          <Btn disabled={busyId === item.id} onClick={() => decide(item, "approve_and_execute")}>
+                            {busyId === item.id ? "Executing…" : "Approve & Execute"}
+                          </Btn>
+                        )}
+                        <Btn variant="ghost" disabled={busyId === item.id} onClick={() => decide(item, "approve")}>Approve</Btn>
+                        <Btn variant="danger" disabled={busyId === item.id} onClick={() => decide(item, "reject")}>Reject</Btn>
                       </div>
                     ) : (
                       <Badge>Admin required</Badge>
                     )
+                  )}
+                  {statusTab === "approved" && item.kind === "workflow" && item.status === "approved" && canExecuteWorkflow && (
+                    <Btn disabled={busyId === item.id} onClick={() => decide(item, "execute")}>
+                      {busyId === item.id ? "Executing…" : "Execute Now"}
+                    </Btn>
                   )}
                 </div>
               );

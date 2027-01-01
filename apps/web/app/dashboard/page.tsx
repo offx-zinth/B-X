@@ -1,11 +1,13 @@
 "use client";
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { apiFetch, formatDate, humanize } from "../../lib/api";
+import { apiFetch, emitShellRefresh, formatDate, humanize } from "../../lib/api";
+import { cleanExecutiveText, formatAuditAction, formatChangeSummary, formatMoney, formatRelativeSync, metricLabel } from "../../lib/executive";
 import { useAuth } from "../../lib/auth";
 import { can, ROLE_BLURB } from "../../lib/permissions";
 import { query } from "../../lib/query";
-import { Badge, Btn, Card, ErrorNote, SectionTitle, Skeleton } from "../../components/ui";
+import { Badge, Btn, Card, ErrorNote, SectionTitle, Skeleton, SuccessNote } from "../../components/ui";
+import LedgerProofDrawer, { LedgerProofKind } from "../../components/LedgerProofDrawer";
 
 function sevTone(s: string): "bad" | "warn" | "good" | "neutral" {
   return s === "HIGH" ? "bad" : s === "MEDIUM" ? "warn" : s === "LOW" ? "good" : "neutral";
@@ -15,7 +17,7 @@ function VerifyLink({ sim }: { sim?: { target?: string; value?: number | string 
   if (!sim?.target || sim.value == null) return null;
   const num = typeof sim.value === "number" ? sim.value : Number(String(sim.value).replace(/,/g, ""));
   if (!Number.isFinite(num)) return null;
-  const q = new URLSearchParams({ target: sim.target, value: String(num), name: `Verify ${sim.target}` }).toString();
+  const q = new URLSearchParams({ target: sim.target, value: String(num), name: `Test ${metricLabel(sim.target)}` }).toString();
   return <Link href={`/simulations?${q}`} className="shrink-0 whitespace-nowrap font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Simulate →</Link>;
 }
 
@@ -36,7 +38,7 @@ function formatEvidence(r: any): string | null {
     const names = ev.node_names?.length ? ev.node_names.join(" · ") : (ev.node_ids || []).map((s: string) => s.slice(0, 8)).join(", ");
     return names ? `${ev.count ?? ""} unlinked: ${names}`.trim() : null;
   }
-  if (ev.ref && ev.value != null) return `${ev.ref} = ${ev.value}`;
+  if (ev.ref && ev.value != null) return `${metricLabel(ev.ref)}: ${ev.value}`;
   return null;
 }
 
@@ -69,6 +71,10 @@ function RadialGauge({ value, label, sub, color }: { value: number; label: strin
 export default function Dashboard() {
   const { session } = useAuth();
   const [d, setD] = useState<any>(null);
+  const [alerts, setAlerts] = useState<any[]>([]);
+  const [draftingId, setDraftingId] = useState("");
+  const [alertNotice, setAlertNotice] = useState("");
+  const [proofKind, setProofKind] = useState<LedgerProofKind>(null);
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -86,7 +92,44 @@ export default function Dashboard() {
       .then(setD)
       .catch((e: any) => setErr(e.message))
       .finally(() => setLoading(false));
+
+    apiFetch("/operations/alerts")
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => { if (j?.alerts) setAlerts(j.alerts); })
+      .catch(() => null);
   }, [session]);
+
+  async function draftAlertWorkflow(al: any) {
+    const rec = al?.recommended_action;
+    if (!rec) return;
+    setDraftingId(al.id);
+    setAlertNotice("");
+    try {
+      const r = await apiFetch("/operations/alerts/draft-workflow", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          alert_id: al.id,
+          title: rec.title,
+          description: rec.description,
+          workflow_type: rec.workflow_type,
+          expected_impact: rec.expected_impact,
+          linked_node_id: al.node_id || null,
+          payload: rec.payload || {},
+        }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.detail || "Could not draft workflow");
+      }
+      emitShellRefresh();
+      setAlertNotice(`Drafted "${rec.title}" for Owner/Admin approval in Approvals queue.`);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to draft workflow");
+    } finally {
+      setDraftingId("");
+    }
+  }
 
   if (loading) {
     return (
@@ -107,6 +150,8 @@ export default function Dashboard() {
   }
 
   const bs = d.business_state || {};
+  const ek = d.executive_kpis || {};
+  const ledger = d.ledger || null;
   const role = d.tenant?.role || session?.role || "Viewer";
   const isEmpty = bs.is_empty || bs.nodes === 0;
   const cb = d.confidence_breakdown || {};
@@ -135,13 +180,13 @@ export default function Dashboard() {
             <h1 className="font-display text-[18px] font-semibold tracking-tight text-[#1E293B]">
               {d.tenant?.name || "Workspace"} — Executive Overview
             </h1>
-            <Badge tone="good">v{d.data_freshness?.graph_version ?? 0} {d.graph_status || "live"}</Badge>
+            <Badge tone="good">{formatRelativeSync(d.data_freshness?.last_observed)}</Badge>
             <Badge tone={d.operational_risk === "HIGH" ? "bad" : d.operational_risk === "MEDIUM" ? "warn" : "good"}>
-              Risk: {d.operational_risk || "—"}
+              Risk: {humanize(d.operational_risk || "Low")}
             </Badge>
           </div>
-          <p className="mt-0.5 truncate font-mono text-[11px] text-[#475569]" title={d.methodology}>
-            Health: {humanize(d.business_health)} · {d.data_freshness?.connected_systems ?? 0} connected systems · Last observed {formatDate(d.data_freshness?.last_observed)} · Role: {role}
+          <p className="mt-0.5 truncate text-[12px] text-[#475569]">
+            Health: {humanize(d.business_health)} · {d.data_freshness?.connected_systems ?? 0} connected systems · Updated {formatDate(d.data_freshness?.last_observed)}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -159,28 +204,162 @@ export default function Dashboard() {
 
       {isEmpty ? (
         <Card className="p-8 text-center">
-          <p className="font-display text-[16px] font-semibold text-[#1E293B]">No operational data yet</p>
+          <p className="font-display text-[17px] font-semibold text-[#1E293B]">Connect your business tools in 3 quick steps</p>
           <p className="mx-auto mt-1.5 max-w-[58ch] text-[13px] text-[#475569]">
-            Upload a CSV/XLSX/JSON export or load a sample business on Data Sources to populate executive KPIs, bottlenecks, and simulations.
+            Link Shopify, Stripe, HubSpot, Zoho CRM, QuickBooks, or Xero with 1-click authorization — or drop a spreadsheet — to populate your reconciled revenue, receivables, and risk overview.
           </p>
           <div className="mt-4 flex justify-center gap-2">
-            <Link href="/data-sources"><Btn>Open Data Sources</Btn></Link>
-            <Link href="/workspace"><Btn variant="ghost">Open Graph</Btn></Link>
+            <Link href="/onboarding"><Btn>Start 3-Step Setup Wizard →</Btn></Link>
+            <Link href="/data-sources"><Btn variant="ghost">Browse All Connectors</Btn></Link>
           </div>
         </Card>
       ) : (
         <>
+          {/* Single-Source-of-Truth Executive Financial & Operational KPI Strip (click any card for line-item proof) */}
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <button
+              type="button"
+              onClick={() => setProofKind("revenue")}
+              className="rounded-lg border border-slate-200 bg-white p-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-colors hover:border-[#0D9488]"
+            >
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Booked Revenue</p>
+                <span className="font-mono text-[9.5px] font-semibold text-[#0F766E]">Proof →</span>
+              </div>
+              <p className="tnum mt-1 font-display text-[22px] font-semibold leading-none text-[#1E293B]">
+                ${Number(ek.total_revenue || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+              </p>
+              <p className="tnum mt-1.5 font-mono text-[10.5px] text-[#0F766E]">
+                ${Number(ek.paid_revenue || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })} collected · {ek.active_orders ?? 0} invoices
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setProofKind("unpaid_ar")}
+              className="rounded-lg border border-slate-200 bg-white p-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-colors hover:border-[#0D9488]"
+            >
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Open / Unpaid AR</p>
+                <span className="font-mono text-[9.5px] font-semibold text-[#0F766E]">Proof →</span>
+              </div>
+              <p className={`tnum mt-1 font-display text-[22px] font-semibold leading-none ${Number(ek.unpaid_ar || 0) > 0 ? "text-amber-700" : "text-[#1E293B]"}`}>
+                ${Number(ek.unpaid_ar || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+              </p>
+              <p className="tnum mt-1.5 font-mono text-[10.5px] text-[#475569]">
+                {ek.unpaid_accounts ?? 0} account{ek.unpaid_accounts === 1 ? "" : "s"}
+                {Number(ek.overdue_ar || 0) > 0 ? ` · $${Number(ek.overdue_ar).toLocaleString(undefined, { maximumFractionDigits: 0 })} overdue` : ""}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setProofKind("margin")}
+              className="rounded-lg border border-slate-200 bg-white p-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-colors hover:border-[#0D9488]"
+            >
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Gross Margin</p>
+                <span className="font-mono text-[9.5px] font-semibold text-[#0F766E]">Proof →</span>
+              </div>
+              <p className="tnum mt-1 font-display text-[22px] font-semibold leading-none text-[#1E293B]">
+                ${Number(ek.gross_margin || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+              </p>
+              <p className="tnum mt-1.5 font-mono text-[10.5px] text-[#0F766E]">
+                {ek.margin_pct ?? 0}% · Cost ${Number(ek.total_cost || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setProofKind("stock_cover")}
+              className="rounded-lg border border-slate-200 bg-white p-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-colors hover:border-[#0D9488]"
+            >
+              <div className="flex items-center justify-between">
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Stock Cover</p>
+                <span className="font-mono text-[9.5px] font-semibold text-[#0F766E]">Proof →</span>
+              </div>
+              <p className="tnum mt-1 font-display text-[22px] font-semibold leading-none text-[#1E293B]">
+                {ek.min_stock_cover_days != null ? `${ek.min_stock_cover_days}d min` : `${Number(ek.inventory_units || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}u`}
+              </p>
+              <p className="tnum mt-1.5 font-mono text-[10.5px] text-[#475569]">
+                {ek.avg_stock_cover_days != null ? `Avg ${ek.avg_stock_cover_days}d · ` : ""}
+                {ek.low_stock_items > 0 ? <span className="text-red-600">{ek.low_stock_items} low buffer</span> : `${Number(ek.inventory_units || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })} units`}
+              </p>
+            </button>
+            <Card className="p-3.5">
+              <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Governance Queue</p>
+              <p className="tnum mt-1 font-display text-[22px] font-semibold leading-none text-[#1E293B]">
+                {bs.pending_approvals ?? 0}
+              </p>
+              <p className="tnum mt-1.5 font-mono text-[10.5px] text-[#475569]">
+                Pending approvals · {bs.open_tasks ?? 0} open tasks
+              </p>
+            </Card>
+          </div>
+
+          <LedgerProofDrawer kind={proofKind} ledger={ledger} onClose={() => setProofKind(null)} />
+
+          {alertNotice && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-teal-200 bg-[#F0FDFA] px-3.5 py-2 text-[12.5px] font-medium text-[#0F766E]">
+              <span>{alertNotice}</span>
+              <Link href="/approvals" className="font-semibold underline">Review in Approvals →</Link>
+            </div>
+          )}
+
+          {/* Proactive Closed-Loop Action Alerts */}
+          {alerts.length > 0 && (
+            <Card className="p-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <SectionTitle
+                  kicker="Proactive Monitor"
+                  title="Actionable cash & inventory alerts"
+                  hint="Detected from your reconciled ledger. Every outbound action requires human approval before execution."
+                />
+                <Link href="/approvals" className="shrink-0 font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">
+                  Approvals Queue →
+                </Link>
+              </div>
+              <div className="mt-3 grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                {alerts.slice(0, 3).map((al: any) => (
+                  <div key={al.id} className="flex flex-col justify-between gap-2.5 rounded-md border border-slate-200 bg-[#F8F7F4] p-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge tone={sevTone(al.severity)}>{al.severity}</Badge>
+                        {al.recommended_action?.payload?.target_app && (
+                          <Badge tone="good">{humanize(al.recommended_action.payload.target_app)}</Badge>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-[12.5px] font-semibold text-[#1E293B]">{al.title}</p>
+                      <p className="mt-0.5 text-[11.5px] text-[#475569]">{al.detail}</p>
+                    </div>
+                    {al.recommended_action && can(role, "workflow.write") && (
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2">
+                        <span className="truncate text-[11px] font-medium text-[#0F766E]">
+                          {al.recommended_action.expected_impact}
+                        </span>
+                        <Btn
+                          variant="ghost"
+                          disabled={draftingId === al.id}
+                          onClick={() => draftAlertWorkflow(al)}
+                        >
+                          {draftingId === al.id ? "Drafting…" : al.recommended_action.label}
+                        </Btn>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
           {/* Power BI KPI + Radial Gauges row */}
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
             <Card className="flex items-center justify-between p-4">
               <div>
-                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Operating Graph</p>
+                <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Connected Records</p>
                 <p className="tnum mt-1 font-display text-[26px] font-semibold leading-none text-[#1E293B]">{bs.nodes ?? 0}</p>
-                <p className="tnum mt-1.5 font-mono text-[11px] text-[#475569]">{bs.edges ?? 0} links · {bs.active_formulas ?? 0} formulas</p>
+                <p className="tnum mt-1.5 font-mono text-[11px] text-[#475569]">{bs.edges ?? 0} relationships · {bs.active_formulas ?? 0} active rules</p>
               </div>
               <div className="flex flex-col items-end gap-1">
-                <Badge tone="good">live</Badge>
-                <span className="tnum font-mono text-[10px] text-slate-400">{bs.pending_formulas ?? 0} pending</span>
+                <Badge tone="good">Active</Badge>
+                <span className="tnum font-mono text-[10px] text-slate-400">{bs.connected_systems ?? 0} systems</span>
               </div>
             </Card>
 
@@ -224,7 +403,7 @@ export default function Dashboard() {
           <div className="grid gap-3 lg:grid-cols-2">
             <Card className="p-4">
               <div className="flex items-start justify-between gap-2">
-                <SectionTitle kicker="Structural Analysis" title="Critical bottlenecks & blast radius" hint="Ranked by fan-out, downstream reach, and binding formulas." />
+                <SectionTitle kicker="Operational Constraints" title="Top bottlenecks & downstream impact" hint="Ranked by operational dependencies, downstream reach, and capacity limits." />
                 <Link href="/dependencies" className="shrink-0 font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Explore →</Link>
               </div>
               <div className="mt-3.5 space-y-2.5">
@@ -239,16 +418,16 @@ export default function Dashboard() {
                           <span className="truncate font-semibold text-[#1E293B]">
                             <span className="mr-1.5 font-mono text-[11px] text-slate-400">{i + 1}.</span>
                             {b.node?.name}
-                            <span className="ml-1.5 font-mono text-[10.5px] font-normal text-[#475569]">{b.node?.type}</span>
+                            <span className="ml-1.5 rounded bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-[#475569] ring-1 ring-slate-200">{b.node?.type}</span>
                           </span>
-                          <span className="tnum shrink-0 font-mono text-[11px] font-semibold text-[#0F766E]">
-                            {b.score} · {b.downstream} down
+                          <span className="tnum shrink-0 text-[11.5px] font-semibold text-[#0F766E]">
+                            {b.downstream} impacted {b.downstream === 1 ? "area" : "areas"}
                           </span>
                         </div>
                         <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
                           <div className="h-full rounded-full bg-[#0D9488]" style={{ width: `${pct}%` }} />
                         </div>
-                        <p className="mt-1 text-[11.5px] text-[#475569]">{b.reason}</p>
+                        <p className="mt-1 text-[11.5px] text-[#475569]">{cleanExecutiveText(b.reason)}</p>
                       </div>
                     );
                   })
@@ -275,7 +454,7 @@ export default function Dashboard() {
                       <tr key={i} className="align-top hover:bg-slate-50/70">
                         <td className="py-2 pr-2"><Badge tone={sevTone(r.severity)}>{r.severity}</Badge></td>
                         <td className="py-2 pr-2">
-                          <p className="font-medium text-[#1E293B]">{r.detail}</p>
+                          <p className="font-medium text-[#1E293B]">{cleanExecutiveText(r.detail)}</p>
                           {formatEvidence(r) && <p className="tnum mt-0.5 font-mono text-[10.5px] text-[#475569]">{formatEvidence(r)}</p>}
                         </td>
                         <td className="whitespace-nowrap py-2 text-right">
@@ -297,13 +476,13 @@ export default function Dashboard() {
             <Card className="p-4">
               <SectionTitle kicker="Decision Queue" title="Recommended actions" />
               <ul className="mt-3 divide-y divide-slate-100">
-                {recs.map((a: any, i: number) => (
+                  {recs.map((a: any, i: number) => (
                   <li key={i} className="py-2.5 text-[12px]">
                     <div className="flex items-start justify-between gap-2">
-                      <p className="font-semibold text-[#1E293B]">{a.action}</p>
+                      <p className="font-semibold text-[#1E293B]">{cleanExecutiveText(a.action)}</p>
                       {a.simulation?.target && can(role, "simulation.write") && <VerifyLink sim={a.simulation} />}
                     </div>
-                    <p className="mt-0.5 text-[11.5px] text-[#475569]">{a.why}</p>
+                    <p className="mt-0.5 text-[11.5px] text-[#475569]">{cleanExecutiveText(a.why)}</p>
                   </li>
                 ))}
                 {!recs.length && <li className="py-3 text-[12px] text-[#475569]">No actions required right now.</li>}
@@ -316,33 +495,39 @@ export default function Dashboard() {
                 <Link href="/scenario-comparison" className="font-mono text-[11px] font-semibold text-[#0F766E] hover:underline">Compare →</Link>
               </div>
               <ul className="mt-3 divide-y divide-slate-100">
-                {sims.slice(0, 5).map((s: any) => (
-                  <li key={s.id} className="py-2 text-[12px]">
-                    <div className="flex items-center gap-2">
-                      <Badge tone={s.status === "done" ? "good" : "bad"}>{s.status}</Badge>
-                      <span className="truncate font-semibold text-[#1E293B]">{s.scenario_name}</span>
-                      <span className="tnum ml-auto font-mono text-[10.5px] text-[#475569]">v{s.base_graph_version ?? "?"} · {s.delta_fields ?? 0}Δ</span>
-                    </div>
-                    <p className="tnum mt-0.5 truncate font-mono text-[10.5px] text-[#475569]">
-                      {(s.changes || []).map((c: any) => `${c.target}=${c.value}`).join(", ") || "baseline"} · {s.duration_days ?? "?"}d
-                    </p>
-                  </li>
-                ))}
-                {!sims.length && <li className="py-3 text-[12px] text-[#475569]">No runs yet.</li>}
+                {sims.slice(0, 5).map((s: any) => {
+                  const fi = s.financial_impact;
+                  const revHit = fi?.revenue_impact_usd;
+                  return (
+                    <li key={s.id} className="py-2 text-[12px]">
+                      <div className="flex items-center gap-2">
+                        <Badge tone={s.status === "done" ? "good" : "bad"}>{s.status === "done" ? "Completed" : humanize(s.status)}</Badge>
+                        <span className="truncate font-semibold text-[#1E293B]">{s.scenario_name}</span>
+                        <span className={`tnum ml-auto shrink-0 font-mono text-[11px] font-semibold ${Number(revHit || 0) < 0 ? "text-red-600" : Number(revHit || 0) > 0 ? "text-[#0F766E]" : "text-[#475569]"}`}>
+                          {revHit != null && revHit !== 0 ? formatMoney(revHit, { signed: true }) : `${s.delta_fields ?? 0} impacts`}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-[#475569]">
+                        {formatChangeSummary(s.changes)} · {fi?.horizon_label || `${s.duration_days ?? 14}-day window`}
+                      </p>
+                    </li>
+                  );
+                })}
+                {!sims.length && <li className="py-3 text-[12px] text-[#475569]">No simulations run yet.</li>}
               </ul>
             </Card>
 
             <Card className="p-4">
-              <SectionTitle kicker="Governance" title="Audit trail" />
-              <ul className="tnum mt-3 divide-y divide-slate-100 font-mono text-[11px]">
+              <SectionTitle kicker="Governance" title="Recent activity" />
+              <ul className="tnum mt-3 divide-y divide-slate-100 text-[11.5px]">
                 {changes.slice(0, 6).map((a: any) => (
                   <li key={a.id} className="flex items-center gap-2 py-2">
-                    <span className="shrink-0 text-slate-400">{String(a.timestamp).slice(11, 16)}</span>
-                    <span className="shrink-0 font-semibold text-[#0F766E]">{a.action}</span>
+                    <span className="shrink-0 font-mono text-[10.5px] text-slate-400">{String(a.timestamp).slice(11, 16)}</span>
+                    <span className="shrink-0 font-semibold text-[#0F766E]">{formatAuditAction(a.action)}</span>
                     <span className="truncate text-[#475569]">{a.resource}</span>
                   </li>
                 ))}
-                {!changes.length && <li className="py-3 font-sans text-[12px] text-[#475569]">No audit events recorded.</li>}
+                {!changes.length && <li className="py-3 text-[12px] text-[#475569]">No workspace activity recorded yet.</li>}
               </ul>
             </Card>
           </div>

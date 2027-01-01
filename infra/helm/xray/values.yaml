@@ -1,4 +1,4 @@
-# Default values for the Business X-Ray chart.
+# Production values for B-X Nexus Helm chart.
 replicaCount:
   api: 2
   web: 2
@@ -9,11 +9,15 @@ image:
   web: xray-web:latest
 
 env:
-  databaseUrl: "postgresql://xray:xray@postgres:5432/xray"
+  appEnv: "production"
+  cookieSecure: "true"
+  # Non-superuser role (`xray_app` with NOBYPASSRLS). Inject real password via ExternalSecret/KMS.
+  databaseUrl: "postgresql://xray_app:CHANGE_ME@postgres:5432/xray"
   redisUrl: "redis://redis:6379/0"
-  readMode: compat          # flip to "normalized" after backfill --verify is clean
-  clamavHost: ""            # production: "clamav:3310"
+  readMode: compat
+  clamavHost: "clamav:3310"
   allowedOrigins: "https://app.example.com"
+  publicApiUrl: "https://api.example.com"
 
 resources:
   api: { requests: { cpu: 250m, memory: 512Mi }, limits: { cpu: "1", memory: 1Gi } }
@@ -23,8 +27,10 @@ ingress:
   enabled: true
   className: nginx
   host: app.example.com
+  apiHost: api.example.com
+  tlsSecretName: bx-nexus-tls
 
 postgresql:
-  enabled: true   # set false when using managed RDS (see infra/terraform)
+  enabled: true   # set false when using managed RDS
 redis:
   enabled: true   # set false when using ElastiCache

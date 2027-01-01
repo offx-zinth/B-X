@@ -6,22 +6,25 @@ traceable operating graph with end-to-end lineage and audit logging.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
 import re
 import secrets
 import time
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Header, UploadFile
+from datetime import datetime, timedelta, timezone
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Header, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from ..core import audit as auditlog
 from ..core import roles as RBAC
 from ..core import versions as ver
 from ..core.secret_box import decrypt_secret, encrypt_secret
-from ..core.store import delete as sdelete, get as sget, insert, list_all, scan, update
-from ..core.tenant import get_ctx
-from ..services import ai_onboarding as onboard_svc, compiler as comp, connectors as live_conn, ingestion as ing, ir as irs, provenance as prov
+from ..core.store import delete as sdelete, get as sget, get_by_id_unscoped, insert, list_all, update
+from ..core.tenant import get_ctx, get_user_record
+from ..services import ai_onboarding as onboard_svc, compiler as comp, composio_oauth, connectors as live_conn, ingestion as ing, ir as irs, oauth_platform as oauth_svc, provenance as prov
+from . import billing
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
@@ -33,11 +36,18 @@ def _now() -> str:
 
 
 def _user(ctx: dict) -> dict:
-    from ..core.store import get_user
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
+    return get_user_record(ctx)
+
+
+def _next_sync_iso(sync_mode: str) -> str | None:
+    now = datetime.now(timezone.utc)
+    if sync_mode == "every_15m":
+        return (now + timedelta(minutes=15)).isoformat()
+    if sync_mode == "hourly":
+        return (now + timedelta(hours=1)).isoformat()
+    if sync_mode == "daily":
+        return (now + timedelta(days=1)).isoformat()
+    return None
 
 
 def _require(ctx: dict, action: str) -> dict:
@@ -359,15 +369,25 @@ def _mask_config(cfg: dict) -> dict:
     return out
 
 
-def _sanitize_conn(conn: dict) -> dict:
+def _sanitize_conn(conn: dict, *, reveal_webhook_secret: str | None = None) -> dict:
+    """Return connector record safe for API responses.
+
+    CRITICAL SECURITY INVARIANT: `webhook_secret` is NEVER returned on GET/PATCH
+    listings. Plaintext is returned ONLY once on creation or explicit rotation.
+    """
     pk = conn.get("provider_key", "")
-    return {
-        **conn,
+    clean = {k: v for k, v in conn.items() if k != "webhook_secret"}
+    out = {
+        **clean,
         "config": _mask_config(conn.get("config") or {}),
         "webhook_url": f"/integrations/webhook/{conn['id']}",
         "has_webhook_secret": bool(conn.get("webhook_secret")),
         "live_api": pk in live_conn.LIVE_FETCHERS,
+        "coming_soon": pk not in live_conn.LIVE_FETCHERS and pk != "webhook_api",
     }
+    if reveal_webhook_secret:
+        out["webhook_secret"] = reveal_webhook_secret
+    return out
 
 
 def _count_connector_links(ctx: dict, conn: dict) -> tuple[int, int]:
@@ -449,6 +469,11 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
         for n in existing_nodes
         if n.get("name")
     }
+    node_ext_idx: dict[tuple[str, str], dict] = {}
+    for n in existing_nodes:
+        ext = str((n.get("properties") or {}).get("external_id") or "").strip().lower()
+        if ext:
+            node_ext_idx[(str(n.get("type") or "").lower(), ext)] = n
     products_by_name: dict[str, dict] = {
         str(n.get("name") or "").strip().lower(): n
         for n in existing_nodes
@@ -478,7 +503,11 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
             return None
         key = (etype.lower(), name.lower())
         clean_props = {k: v for k, v in props.items() if v is not None and v != ""}
-        cur = node_idx.get(key)
+        ext_id = str(clean_props.get("external_id") or "").strip().lower()
+        ext_key = (etype.lower(), ext_id) if ext_id else None
+        cur = node_ext_idx.get(ext_key) if ext_key else None
+        if not cur:
+            cur = node_idx.get(key)
         if cur:
             merged_props = {**(cur.get("properties") or {}), **clean_props}
             docs = list(cur.get("source_docs") or [])
@@ -507,6 +536,8 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                 },
             )
             node_idx[key] = upd
+            if ext_key:
+                node_ext_idx[ext_key] = upd
             node_by_id[upd["id"]] = upd
             if etype == "Product":
                 products_by_name[name.lower()] = upd
@@ -532,6 +563,8 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
             },
         )
         node_idx[key] = rec
+        if ext_key:
+            node_ext_idx[ext_key] = rec
         node_by_id[rec["id"]] = rec
         if etype == "Product":
             products_by_name[name.lower()] = rec
@@ -553,6 +586,15 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
     for r in rows:
         if not isinstance(r, dict):
             continue
+        single_product_row = bool(r.get("product_id")) and not any(
+            r.get(k) for k in ("customer_id", "order_id", "payment_id")
+        )
+        single_customer_row = bool(r.get("customer_id")) and not any(
+            r.get(k) for k in ("order_id", "payment_id", "product_id")
+        )
+        single_bill_row = r.get("cost") is not None and not any(
+            r.get(k) for k in ("product_id", "customer_id", "order_id", "payment_id")
+        )
         if r.get("product_id"):
             prod = upsert_entity(
                 "Product",
@@ -563,7 +605,7 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                     "stock_units": r.get("stock_units"),
                     "vendor": r.get("vendor"),
                     "active": r.get("active"),
-                    "external_id": r.get("external_id"),
+                    "external_id": r.get("product_external_id") or (r.get("external_id") if single_product_row else None),
                 },
             )
             if r.get("vendor"):
@@ -608,6 +650,21 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                 },
             )
 
+        if r.get("cost") is not None and float(r.get("cost") or 0) > 0 and r.get("status") != "void":
+            cost_node = upsert_entity(
+                "Cost",
+                r.get("bill_id") or r.get("cost_id") or f"{r.get('supplier_id') or provider} Bill",
+                {
+                    "amount": float(r["cost"]),
+                    "cost": float(r["cost"]),
+                    "currency": r.get("currency"),
+                    "external_id": r.get("cost_external_id") or (r.get("external_id") if single_bill_row else None),
+                },
+            )
+            if r.get("supplier_id"):
+                sup = upsert_entity("Supplier", r["supplier_id"], {})
+                ensure_edge(sup, cost_node, "bills")
+
         if r.get("machine_id"):
             mach = upsert_entity(
                 "Machine",
@@ -623,10 +680,11 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                 mat = upsert_entity("Material", r["material_id"], {})
                 ensure_edge(mat, mach, "feeds")
 
-        if r.get("production_line"):
+        pline_name = r.get("production_line") or r.get("production_id")
+        if pline_name:
             pline = upsert_entity(
                 "Production",
-                r["production_line"],
+                pline_name,
                 {
                     "daily_output": r.get("daily_output"),
                     "unit_cost": r.get("unit_cost"),
@@ -682,6 +740,7 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                     "balance": r.get("balance"),
                     "orders_count": r.get("orders_count"),
                     "total_spent": r.get("total_spent"),
+                    "external_id": r.get("customer_external_id") or (r.get("external_id") if single_customer_row else None),
                 },
             )
 
@@ -698,6 +757,7 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                     "status": r.get("status"),
                     "close_date": r.get("close_date"),
                     "currency": r.get("currency"),
+                    "external_id": r.get("order_external_id"),
                 },
             )
             if cust and order:
@@ -719,21 +779,19 @@ def _compile_connector_records(ctx: dict, conn: dict, table_hint: str, rows: lis
                 r["payment_id"],
                 {
                     "amount": r.get("amount"),
+                    "amount_due": r.get("amount_due"),
                     "revenue": r.get("revenue"),
                     "status": r.get("status"),
                     "currency": r.get("currency"),
                     "margin_pct": r.get("margin_pct"),
                     "aging_days": r.get("aging_days"),
+                    "external_id": r.get("payment_external_id"),
                 },
             )
             if cust and pay:
                 ensure_edge(cust, pay, "pays")
             if order and pay:
                 ensure_edge(order, pay, "settles")
-            elif cust and pay:
-                # Cross-system link: connect Stripe Payment to CRM Orders placed by the same Customer
-                for co in orders_by_customer.get(cust["id"], []):
-                    ensure_edge(co, pay, "settles")
 
     # Fallback to IR compiler if custom webhook rows had non-standard columns
     if not touched_nodes:
@@ -781,6 +839,32 @@ class ZohoExchangeIn(BaseModel):
     accounts_server: str = "https://accounts.zoho.com"
     redirect_uri: str = "http://localhost:3000/data-sources"
     conn_id: str | None = None
+    state: str | None = None
+
+
+class OAuthStartIn(BaseModel):
+    return_to: str = "/onboarding"
+    shop_domain: str = ""
+    zoho_accounts_url: str = "https://accounts.zoho.com"
+
+
+class OAuthExchangeIn(BaseModel):
+    code: str = Field(min_length=2)
+    state: str = Field(min_length=8)
+    redirect_uri: str = ""
+    shop_domain: str = ""
+    realm_id: str = ""
+    accounts_server: str = ""
+
+
+class OAuthQuickConnectIn(BaseModel):
+    shop_domain: str = ""
+    label: str = ""
+
+
+class ComposioCompleteIn(BaseModel):
+    state: str = Field(min_length=8)
+    connected_account_id: str = Field(min_length=3)
 
 
 class OnboardAnalyzeIn(BaseModel):
@@ -809,7 +893,16 @@ def catalog(ctx: dict = Depends(get_ctx)):
         {
             **c,
             "live_api": c["key"] in live_conn.LIVE_FETCHERS,
-            "sync_strategy": "live_api" if c["key"] in live_conn.LIVE_FETCHERS else "webhook_or_onboarding",
+            "oauth_1click": c["key"] in oauth_svc.OAUTH_PROVIDERS,
+            "oauth_platform_configured": (
+                oauth_svc.is_platform_configured(c["key"]) if c["key"] in oauth_svc.OAUTH_PROVIDERS else False
+            ),
+            "coming_soon": c["key"] not in live_conn.LIVE_FETCHERS and c["key"] != "webhook_api",
+            "sync_strategy": (
+                "live_api"
+                if c["key"] in live_conn.LIVE_FETCHERS
+                else ("webhook_push" if c["key"] == "webhook_api" else "webhook_or_onboarding")
+            ),
         }
         for c in CONNECTOR_CATALOG
     ]
@@ -826,12 +919,14 @@ def list_connectors(ctx: dict = Depends(get_ctx)):
 @router.post("/")
 def create_connector(b: ConnectorCreate, ctx: dict = Depends(get_ctx)):
     _require(ctx, "ingest.write")
+    billing.check_quota(ctx, "connectors")
     spec = CATALOG_BY_KEY.get(b.provider_key)
     if not spec:
         raise HTTPException(400, f"unknown connector provider_key: {b.provider_key}")
-    if b.sync_mode not in ("manual", "hourly", "daily", "webhook"):
-        raise HTTPException(400, "sync_mode must be manual, hourly, daily, or webhook")
+    if b.sync_mode not in ("manual", "every_15m", "hourly", "daily", "webhook"):
+        raise HTTPException(400, "sync_mode must be manual, every_15m, hourly, daily, or webhook")
     now = _now()
+    raw_wh_secret = "bxwh_" + secrets.token_urlsafe(18)
     rec = insert(
         "integrations",
         ctx,
@@ -842,10 +937,11 @@ def create_connector(b: ConnectorCreate, ctx: dict = Depends(get_ctx)):
             "name": b.name.strip(),
             "config": _encrypt_config(b.config or {}),
             "sync_mode": b.sync_mode,
+            "next_sync_at": _next_sync_iso(b.sync_mode) if b.enabled else None,
             "enabled": b.enabled,
             "health": "configured",
             "entities_mapped": spec["entities_mapped"],
-            "webhook_secret": "bxwh_" + secrets.token_urlsafe(18),
+            "webhook_secret": encrypt_secret(raw_wh_secret),
             "last_sync_at": None,
             "records_synced": 0,
             "nodes_linked": 0,
@@ -855,7 +951,20 @@ def create_connector(b: ConnectorCreate, ctx: dict = Depends(get_ctx)):
         },
     )
     auditlog.record(ctx, "integration.connect", f"integration:{rec['id']}", after={"provider": b.provider_key, "name": b.name})
-    return _sanitize_conn(rec)
+    return _sanitize_conn(rec, reveal_webhook_secret=raw_wh_secret)
+
+
+@router.post("/{conn_id}/rotate-webhook-secret")
+def rotate_webhook_secret(conn_id: str, ctx: dict = Depends(get_ctx)):
+    """Rotate per-connector webhook signing secret (Owner/Admin only; shown once)."""
+    _require(ctx, "admin.write")
+    cur = sget("integrations", ctx, conn_id)
+    if not cur:
+        raise HTTPException(404, "integration not found")
+    raw_wh_secret = "bxwh_" + secrets.token_urlsafe(18)
+    updated = update("integrations", ctx, conn_id, {"webhook_secret": encrypt_secret(raw_wh_secret), "updated_at": _now()})
+    auditlog.record(ctx, "integration.rotate_webhook_secret", f"integration:{conn_id}")
+    return _sanitize_conn(updated, reveal_webhook_secret=raw_wh_secret)
 
 
 @router.patch("/{conn_id}")
@@ -868,11 +977,16 @@ def patch_connector(conn_id: str, b: ConnectorPatch, ctx: dict = Depends(get_ctx
     if b.name is not None:
         patch["name"] = b.name.strip()
     if b.sync_mode is not None:
-        if b.sync_mode not in ("manual", "hourly", "daily", "webhook"):
+        if b.sync_mode not in ("manual", "every_15m", "hourly", "daily", "webhook"):
             raise HTTPException(400, "invalid sync_mode")
         patch["sync_mode"] = b.sync_mode
+        patch["next_sync_at"] = _next_sync_iso(b.sync_mode) if (b.enabled if b.enabled is not None else cur.get("enabled", True)) else None
     if b.enabled is not None:
         patch["enabled"] = b.enabled
+        if not b.enabled:
+            patch["next_sync_at"] = None
+        elif "next_sync_at" not in patch:
+            patch["next_sync_at"] = _next_sync_iso(cur.get("sync_mode", "manual"))
     if b.config is not None:
         merged = dict(cur.get("config") or {})
         for k, v in b.config.items():
@@ -919,21 +1033,35 @@ def test_connector(conn_id: str, ctx: dict = Depends(get_ctx)):
         auditlog.record(ctx, "integration.test", f"integration:{conn_id}", after={"health": health, "live": True})
         return {**live_res, "missing_fields": [], "live": True}
 
-    health = "healthy"
     is_live_cap = cur.get("provider_key", "") in live_conn.LIVE_FETCHERS
+    if is_live_cap:
+        health = "healthy"
+        detail = "All required connection parameters validated."
+        update("integrations", ctx, conn_id, {"health": health, "last_tested_at": _now(), "updated_at": _now()})
+        auditlog.record(ctx, "integration.test", f"integration:{conn_id}", after={"health": health})
+        return {"ok": True, "health": health, "detail": detail, "missing_fields": [], "live": False}
+
+    # Honest reporting for webhook-only / coming-soon connectors: NEVER claim fake live "healthy".
+    health = "configured"
     detail = (
-        "All required connection parameters validated."
-        if is_live_cap
-        else "Configuration saved. Push live data via Webhook URL or import exports in AI Onboarding."
+        "Webhook push endpoint ready — send signed POST events to its Webhook URL."
+        if cur.get("provider_key") == "webhook_api"
+        else "Live pull connector coming soon — push live records via Webhook URL or import exports in AI Onboarding."
     )
     update("integrations", ctx, conn_id, {"health": health, "last_tested_at": _now(), "updated_at": _now()})
-    auditlog.record(ctx, "integration.test", f"integration:{conn_id}", after={"health": health})
-    return {"ok": True, "health": health, "detail": detail, "missing_fields": [], "live": False}
+    auditlog.record(ctx, "integration.test", f"integration:{conn_id}", after={"health": health, "live": False})
+    return {
+        "ok": cur.get("provider_key") == "webhook_api",
+        "health": health,
+        "coming_soon": cur.get("provider_key") != "webhook_api",
+        "detail": detail,
+        "missing_fields": [],
+        "live": False,
+    }
 
 
-@router.post("/{conn_id}/sync")
-def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(get_ctx)):
-    _require(ctx, "ingest.write")
+def sync_connector_internal(ctx: dict, conn_id: str, *, table_hint_in: str | None = None, records: list[dict] | None = None, live: bool | None = None, trigger: str = "manual_sync") -> dict:
+    """Reusable tenant-scoped sync pipeline called by both REST API and background scheduler."""
     cur = sget("integrations", ctx, conn_id)
     if not cur:
         raise HTTPException(404, "integration not found")
@@ -950,7 +1078,7 @@ def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(ge
             "provider_key": cur.get("provider_key"),
             "connector_name": cur.get("name"),
             "status": "RUNNING",
-            "trigger": "payload" if (b and b.records) else "manual_sync",
+            "trigger": "payload" if records else trigger,
             "rows_synced": 0,
             "nodes_linked": 0,
             "edges_linked": 0,
@@ -964,11 +1092,25 @@ def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(ge
     try:
         live_meta = None
         dec_cfg = _decrypt_config(cur.get("config") or {})
-        if b and b.records is not None:
-            table_hint = b.table_hint or dec_cfg.get("target_table") or cur["provider_key"]
-            rows = b.records
+        if records is not None:
+            table_hint = table_hint_in or dec_cfg.get("target_table") or cur["provider_key"]
+            rows = records
         else:
-            fetched = live_conn.run_live_fetch(cur["provider_key"], dec_cfg, force_live=(b.live if b else None))
+            try:
+                fetched = live_conn.run_live_fetch(cur["provider_key"], dec_cfg, force_live=live)
+            except Exception as first_err:
+                # Auto-refresh expired OAuth token via Composio if this connector was linked with Composio
+                ca_id = (dec_cfg.get("composio_account_id") or "").strip()
+                if ca_id and composio_oauth.is_enabled() and ("401" in str(first_err) or "auth" in str(first_err).lower()):
+                    fresh = composio_oauth.fetch_connected_account(ca_id)
+                    if fresh.get("active") and fresh["config"].get("access_token"):
+                        dec_cfg = {**dec_cfg, **fresh["config"]}
+                        update("integrations", ctx, conn_id, {"config": _encrypt_config(dec_cfg), "updated_at": _now()})
+                        fetched = live_conn.run_live_fetch(cur["provider_key"], dec_cfg, force_live=live)
+                    else:
+                        raise
+                else:
+                    raise
             if fetched is not None:
                 table_hint, rows, live_meta = fetched
                 if isinstance(live_meta, dict) and live_meta.get("_refreshed_access_token"):
@@ -976,7 +1118,7 @@ def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(ge
                     new_cfg = dict(cur.get("config") or {})
                     new_cfg["access_token"] = encrypt_secret(refreshed_tok)
                     update("integrations", ctx, conn_id, {"config": new_cfg, "updated_at": _now()})
-            elif live_conn._is_test_env() or (b is not None and b.live is False):
+            elif live_conn._is_test_env() or live is False:
                 table_hint, rows = _default_sync_rows(cur["provider_key"], cur["name"])
             else:
                 raise ValueError(
@@ -994,7 +1136,7 @@ def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(ge
             run["id"],
             {
                 "status": "COMPLETED",
-                "trigger": "live_api" if live_meta is not None else run["trigger"],
+                "trigger": ("scheduled" if trigger == "scheduled" else ("live_api" if live_meta is not None else run["trigger"])),
                 "rows_synced": compiled["rows"],
                 "nodes_linked": compiled["nodes"],
                 "edges_linked": compiled["edges"],
@@ -1011,69 +1153,165 @@ def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(ge
             {
                 "health": "healthy",
                 "last_sync_at": finished,
+                "next_sync_at": _next_sync_iso(cur.get("sync_mode", "manual")),
+                "sync_cursor": (live_meta or {}).get("cursor") if isinstance(live_meta, dict) else cur.get("sync_cursor"),
                 "records_synced": compiled["rows"],
                 "nodes_linked": distinct_nodes,
                 "edges_linked": distinct_edges,
                 "updated_at": finished,
             },
         )
+        # Snapshot time-series KPIs after every sync so BI trends stay live
+        try:
+            from ..services import metrics_ts as _mts
+            _mts.record_snapshot(ctx, source=f"sync:{cur.get('provider_key')}")
+        except Exception:
+            pass
         auditlog.record(
             ctx,
             "integration.sync",
             f"integration:{conn_id}",
-            after={"rows": compiled["rows"], "nodes": compiled["nodes"], "edges": compiled["edges"], "version": compiled["version"], "live": live_meta is not None},
+            after={"rows": compiled["rows"], "nodes": compiled["nodes"], "edges": compiled["edges"], "version": compiled["version"], "live": live_meta is not None, "trigger": trigger},
         )
         return {"run": run_done, "graph": compiled, "live_meta": live_meta}
     except ValueError as e:
         dur = int((time.perf_counter() - t0) * 1000)
-        update(
-            "integration_runs",
-            ctx,
-            run["id"],
-            {"status": "FAILED", "error": str(e)[:400], "finished_at": _now(), "duration_ms": dur},
-        )
+        update("integration_runs", ctx, run["id"], {"status": "FAILED", "error": str(e)[:400], "finished_at": _now(), "duration_ms": dur})
         raise HTTPException(400, str(e)[:300])
     except Exception as e:
         dur = int((time.perf_counter() - t0) * 1000)
-        update(
-            "integration_runs",
-            ctx,
-            run["id"],
-            {"status": "FAILED", "error": str(e)[:400], "finished_at": _now(), "duration_ms": dur},
-        )
+        update("integration_runs", ctx, run["id"], {"status": "FAILED", "error": str(e)[:400], "finished_at": _now(), "duration_ms": dur})
         update("integrations", ctx, conn_id, {"health": "error", "updated_at": _now()})
         raise HTTPException(502, f"sync failed: {str(e)[:260]}")
 
 
-@router.post("/webhook/{conn_id}")
-def ingest_webhook(
-    conn_id: str,
-    payload: dict,
-    x_bx_webhook_secret: str | None = Header(default=None),
-):
-    """Push real-time events from any external app (Stripe, Salesforce, n8n, Zapier, ERP).
+@router.post("/{conn_id}/sync")
+def sync_connector(conn_id: str, b: SyncIn | None = None, ctx: dict = Depends(get_ctx)):
+    _require(ctx, "ingest.write")
+    return sync_connector_internal(
+        ctx,
+        conn_id,
+        table_hint_in=(b.table_hint if b else None),
+        records=(b.records if b else None),
+        live=(b.live if b else None),
+        trigger="manual_sync",
+    )
 
-    Authenticates via per-connector `X-BX-Webhook-Secret` header (no user JWT required).
+
+def _verify_webhook_auth(cur: dict, raw_body: bytes, headers) -> bool:
+    """Verify native provider HMAC signatures (Stripe, Shopify, HubSpot) OR X-BX-Webhook-Secret."""
+    enc_secret = str(cur.get("webhook_secret") or "")
+    expected = decrypt_secret(enc_secret) if enc_secret else ""
+    if not expected:
+        return False
+
+    bx_hdr = headers.get("x-bx-webhook-secret") or ""
+    if bx_hdr and hmac.compare_digest(bx_hdr.strip(), expected):
+        return True
+
+    # Native Stripe-Signature: t=...,v1=<hex>
+    stripe_sig = headers.get("stripe-signature") or ""
+    if stripe_sig:
+        parts = dict(kv.split("=", 1) for kv in stripe_sig.split(",") if "=" in kv)
+        ts = parts.get("t", "")
+        v1 = parts.get("v1", "")
+        if ts and v1:
+            signed_payload = f"{ts}.".encode("utf-8") + raw_body
+            mac = hmac.new(expected.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(mac, v1):
+                return True
+
+    # Native Shopify X-Shopify-Hmac-Sha256 (base64 HMAC-SHA256)
+    shopify_sig = headers.get("x-shopify-hmac-sha256") or ""
+    if shopify_sig:
+        digest = base64.b64encode(hmac.new(expected.encode("utf-8"), raw_body, hashlib.sha256).digest()).decode("ascii")
+        if hmac.compare_digest(digest, shopify_sig.strip()):
+            return True
+
+    # Native HubSpot X-HubSpot-Signature-v3 or generic X-BX-Signature: sha256=<hex>
+    generic_sig = (headers.get("x-bx-signature") or "").replace("sha256=", "").strip()
+    if generic_sig:
+        mac = hmac.new(expected.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(mac, generic_sig):
+            return True
+
+    return False
+
+
+def _normalize_webhook_payload(provider_key: str, payload: dict, default_table: str) -> tuple[str, list[dict]]:
+    """Map native Stripe/Shopify/generic webhook JSON envelopes into typed graph records."""
+    if isinstance(payload.get("records"), list):
+        return str(payload.get("table") or default_table), payload["records"]
+    # Native Stripe event envelope: {"type": "invoice.paid", "data": {"object": {...}}}
+    if provider_key == "stripe" and isinstance(payload.get("data"), dict) and isinstance(payload["data"].get("object"), dict):
+        obj = payload["data"]["object"]
+        ev_type = str(payload.get("type") or "")
+        try:
+            stripe_div = float(live_conn.stripe_divisor(obj.get("currency")) or 100.0)
+        except Exception:
+            stripe_div = 100.0
+        if ev_type.startswith("invoice."):
+            return "payments", [{
+                "payment_id": obj.get("number") or obj.get("id"),
+                "order_id": obj.get("id"),
+                "customer_id": obj.get("customer_name") or obj.get("customer_email") or obj.get("customer") or "Stripe Customer",
+                "revenue": round((obj.get("amount_paid") or obj.get("total") or 0) / stripe_div, 2),
+                "amount": round((obj.get("total") or 0) / stripe_div, 2),
+                "status": obj.get("status") or "paid",
+                "source_system": "stripe",
+            }]
+        if ev_type.startswith("customer."):
+            return "customers", [{
+                "customer_id": obj.get("name") or obj.get("email") or obj.get("id"),
+                "email": obj.get("email") or "",
+                "balance": round((obj.get("balance") or 0) / stripe_div, 2),
+                "source_system": "stripe",
+            }]
+    # Native Shopify order webhook
+    if provider_key == "shopify" and ("line_items" in payload or "total_price" in payload):
+        cust = payload.get("customer") or {}
+        cname = f"{cust.get('first_name', '')} {cust.get('last_name', '')}".strip() or cust.get("email") or "Guest"
+        li0 = (payload.get("line_items") or [{}])[0]
+        return "orders", [{
+            "order_id": payload.get("name") or str(payload.get("id", "shopify-order")),
+            "customer_id": cname,
+            "product_id": li0.get("title") or "Order Item",
+            "quantity": sum(int(x.get("quantity") or 1) for x in (payload.get("line_items") or [{}])),
+            "revenue": float(payload.get("total_price") or 0),
+            "status": payload.get("financial_status") or "pending",
+            "source_system": "shopify",
+        }]
+    return str(payload.get("table") or default_table), [payload]
+
+
+@router.post("/webhook/{conn_id}")
+async def ingest_webhook(conn_id: str, request: Request):
+    """Push real-time events from Stripe, Shopify, HubSpot, n8n, Zapier, or custom ERPs.
+
+    Authenticates via native provider HMAC (`Stripe-Signature`, `X-Shopify-Hmac-Sha256`,
+    `X-BX-Signature`) or `X-BX-Webhook-Secret`. Uses indexed single-row lookup (no full table scan).
     """
-    cur = next((c for c in scan("integrations") if c.get("id") == conn_id), None)
+    cur = get_by_id_unscoped("integrations", conn_id)
     if not cur:
         raise HTTPException(404, "integration not found")
-    expected_secret = str(cur.get("webhook_secret") or "")
-    if not expected_secret or not x_bx_webhook_secret or not hmac.compare_digest(x_bx_webhook_secret, expected_secret):
-        raise HTTPException(403, "invalid webhook secret")
+    raw_body = await request.body()
+    if not _verify_webhook_auth(cur, raw_body, request.headers):
+        raise HTTPException(403, "invalid webhook secret or HMAC signature")
     if not cur.get("enabled", True):
         raise HTTPException(409, "integration is disabled")
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+        if not isinstance(payload, dict):
+            payload = {"records": payload if isinstance(payload, list) else []}
+    except Exception:
+        raise HTTPException(400, "invalid JSON payload")
     ctx = {
         "tenant_id": cur["tenant_id"],
         "user_id": f"webhook:{conn_id}",
         "email": f"webhook@{cur.get('provider_key', 'connector')}",
     }
-    raw_records = payload.get("records")
-    if isinstance(raw_records, list):
-        rows = raw_records
-    else:
-        rows = [payload]
-    table_hint = str(payload.get("table") or (cur.get("config") or {}).get("target_table") or cur.get("provider_key"))
+    default_table = str((cur.get("config") or {}).get("target_table") or cur.get("provider_key"))
+    table_hint, rows = _normalize_webhook_payload(cur.get("provider_key", ""), payload, default_table)
     compiled = _compile_connector_records(ctx, cur, table_hint, rows)
     finished = _now()
     distinct_nodes, distinct_edges = _count_connector_links(ctx, cur)
@@ -1113,15 +1351,351 @@ def ingest_webhook(
     return {"accepted": True, "graph": compiled}
 
 
+@router.get("/oauth/providers")
+def oauth_providers(ctx: dict = Depends(get_ctx)):
+    """Return the 6 flagship 1-click platform-owned OAuth connectors & live workspace connection status."""
+    existing = list_all("integrations", ctx)
+    return {"providers": oauth_svc.list_oauth_providers(existing)}
+
+
+@router.post("/oauth/{provider}/start")
+def oauth_start(provider: str, b: OAuthStartIn, ctx: dict = Depends(get_ctx)):
+    """Start 1-click platform-owned OAuth authorization (zero customer API-key hunting)."""
+    _require(ctx, "ingest.write")
+    try:
+        return oauth_svc.build_authorize_payload(
+            provider.strip().lower(),
+            tenant_id=str(ctx.get("tenant_id") or ""),
+            user_id=str(ctx.get("user_id") or ""),
+            return_to=b.return_to,
+            shop_domain=b.shop_domain,
+            zoho_accounts_url=b.zoho_accounts_url,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/oauth/{provider}/exchange")
+def oauth_exchange(provider: str, b: OAuthExchangeIn, ctx: dict = Depends(get_ctx)):
+    """Verify signed CSRF state, exchange OAuth code using platform credentials, save encrypted & auto-sync."""
+    _require(ctx, "ingest.write")
+    prov_key = provider.strip().lower()
+    try:
+        st = oauth_svc.verify_state(b.state, consume=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if (
+        st.get("tenant_id") != str(ctx.get("tenant_id") or "")
+        or st.get("user_id") != str(ctx.get("user_id") or "")
+        or st.get("provider_key") != prov_key
+    ):
+        raise HTTPException(403, "OAuth state does not match current workspace or provider")
+
+    r_uri = oauth_svc.redirect_uri_for(st.get("return_to") or "/onboarding")
+    try:
+        token_cfg = oauth_svc.exchange_oauth_code(
+            prov_key,
+            code=b.code,
+            redirect_uri=r_uri,
+            shop_domain=b.shop_domain or st.get("shop_domain") or "",
+            realm_id=b.realm_id,
+            accounts_server=b.accounts_server or st.get("zoho_accounts_url") or "",
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    spec = CATALOG_BY_KEY.get(prov_key)
+    if not spec:
+        raise HTTPException(400, f"unknown connector: {prov_key}")
+
+    now = _now()
+    existing = next((c for c in list_all("integrations", ctx) if c.get("provider_key") == prov_key), None)
+    if existing:
+        merged_cfg = {**_decrypt_config(existing.get("config") or {}), **token_cfg}
+        conn = update(
+            "integrations",
+            ctx,
+            existing["id"],
+            {"config": _encrypt_config(merged_cfg), "health": "healthy", "enabled": True, "updated_at": now},
+        )
+    else:
+        billing.check_quota(ctx, "connectors")
+        raw_wh_secret = "bxwh_" + secrets.token_urlsafe(18)
+        conn = insert(
+            "integrations",
+            ctx,
+            {
+                "provider_key": prov_key,
+                "provider_name": spec["name"],
+                "category": spec["category"],
+                "name": f"{spec['name']} (OAuth)",
+                "config": _encrypt_config(token_cfg),
+                "sync_mode": "hourly",
+                "next_sync_at": _next_sync_iso("hourly"),
+                "enabled": True,
+                "health": "healthy",
+                "entities_mapped": spec["entities_mapped"],
+                "webhook_secret": encrypt_secret(raw_wh_secret),
+                "last_sync_at": None,
+                "records_synced": 0,
+                "nodes_linked": 0,
+                "edges_linked": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+
+    # Attempt immediate initial live sync so the customer sees populated data right away
+    sync_result: dict | None = None
+    try:
+        plain_cfg = _decrypt_config(conn.get("config") or {})
+        fetched = live_conn.run_live_fetch(prov_key, plain_cfg, force_live=True)
+        if fetched:
+            table_hint, rows, meta = fetched
+            compiled = _compile_connector_records(ctx, conn, table_hint, rows)
+            finished = _now()
+            distinct_nodes, distinct_edges = _count_connector_links(ctx, conn)
+            conn = update(
+                "integrations",
+                ctx,
+                conn["id"],
+                {
+                    "health": "healthy",
+                    "last_sync_at": finished,
+                    "records_synced": compiled["rows"],
+                    "nodes_linked": distinct_nodes,
+                    "edges_linked": distinct_edges,
+                    "updated_at": finished,
+                },
+            )
+            sync_result = {"ok": True, "graph": compiled, "meta": meta}
+    except Exception as e:
+        sync_result = {"ok": False, "error": str(e)[:220]}
+
+    auditlog.record(ctx, "integration.oauth", f"integration:{conn['id']}", after={"provider": prov_key, "mode": "platform_oauth"})
+    return {"ok": True, "integration": _sanitize_conn(conn), "sync": sync_result}
+
+
+@router.post("/oauth/{provider}/composio-complete")
+def oauth_composio_complete(provider: str, b: ComposioCompleteIn, ctx: dict = Depends(get_ctx)):
+    """Complete a Composio 1-click Connect Link redirect, store encrypted tokens, and sync live records."""
+    _require(ctx, "ingest.write")
+    prov_key = provider.strip().lower()
+    try:
+        st = oauth_svc.verify_state(b.state, consume=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if (
+        st.get("tenant_id") != str(ctx.get("tenant_id") or "")
+        or st.get("user_id") != str(ctx.get("user_id") or "")
+        or st.get("provider_key") != prov_key
+    ):
+        raise HTTPException(403, "OAuth state does not match current workspace or provider")
+
+    try:
+        acct = composio_oauth.fetch_connected_account(b.connected_account_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if acct.get("user_id") != f"bx_tenant_{ctx['tenant_id']}":
+        raise HTTPException(403, "Composio connected account does not belong to current workspace")
+    expected_toolkit = composio_oauth.BX_TO_COMPOSIO_SLUG.get(prov_key, "")
+    if not expected_toolkit or str(acct.get("toolkit") or "").lower() != expected_toolkit.lower():
+        raise HTTPException(403, "Composio connected account toolkit does not match provider")
+    if not acct.get("active"):
+        raise HTTPException(409, f"{prov_key} authorization is not active yet (status: {acct.get('status')}). Please complete sign-in and try again.")
+
+    spec = CATALOG_BY_KEY.get(prov_key)
+    if not spec:
+        raise HTTPException(400, f"unknown connector: {prov_key}")
+
+    now = _now()
+    token_cfg = acct["config"]
+    existing = next((c for c in list_all("integrations", ctx) if c.get("provider_key") == prov_key), None)
+    if existing:
+        merged_cfg = {**_decrypt_config(existing.get("config") or {}), **token_cfg}
+        conn = update(
+            "integrations",
+            ctx,
+            existing["id"],
+            {"config": _encrypt_config(merged_cfg), "health": "healthy", "enabled": True, "updated_at": now},
+        )
+    else:
+        billing.check_quota(ctx, "connectors")
+        raw_wh_secret = "bxwh_" + secrets.token_urlsafe(18)
+        conn = insert(
+            "integrations",
+            ctx,
+            {
+                "provider_key": prov_key,
+                "provider_name": spec["name"],
+                "category": spec["category"],
+                "name": f"{spec['name']} (1-Click OAuth)",
+                "config": _encrypt_config(token_cfg),
+                "sync_mode": "hourly",
+                "next_sync_at": _next_sync_iso("hourly"),
+                "enabled": True,
+                "health": "healthy",
+                "entities_mapped": spec["entities_mapped"],
+                "webhook_secret": encrypt_secret(raw_wh_secret),
+                "last_sync_at": None,
+                "records_synced": 0,
+                "nodes_linked": 0,
+                "edges_linked": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+
+    sync_result: dict | None = None
+    try:
+        plain_cfg = _decrypt_config(conn.get("config") or {})
+        fetched = live_conn.run_live_fetch(prov_key, plain_cfg, force_live=True)
+        if fetched:
+            table_hint, rows, meta = fetched
+            compiled = _compile_connector_records(ctx, conn, table_hint, rows)
+            finished = _now()
+            distinct_nodes, distinct_edges = _count_connector_links(ctx, conn)
+            conn = update(
+                "integrations",
+                ctx,
+                conn["id"],
+                {
+                    "health": "healthy",
+                    "last_sync_at": finished,
+                    "records_synced": compiled["rows"],
+                    "nodes_linked": distinct_nodes,
+                    "edges_linked": distinct_edges,
+                    "updated_at": finished,
+                },
+            )
+            sync_result = {"ok": True, "graph": compiled, "meta": meta}
+    except Exception as e:
+        sync_result = {"ok": False, "error": str(e)[:220]}
+
+    auditlog.record(
+        ctx,
+        "integration.oauth",
+        f"integration:{conn['id']}",
+        after={"provider": prov_key, "mode": "composio_oauth", "composio_account_id": acct["id"]},
+    )
+    return {"ok": True, "integration": _sanitize_conn(conn), "sync": sync_result}
+
+
+@router.post("/oauth/{provider}/quick-connect")
+def oauth_quick_connect(provider: str, b: OAuthQuickConnectIn, ctx: dict = Depends(get_ctx)):
+    """1-click sandbox/preview OAuth connection for instant onboarding when platform OAuth keys aren't set yet."""
+    _require(ctx, "ingest.write")
+    from ..core.config import settings as _cfg
+    if (_cfg.ENV or "development").strip().lower() in ("production", "prod"):
+        raise HTTPException(403, "Quick sandbox connect is disabled in production; use live OAuth authorization.")
+    prov_key = provider.strip().lower()
+    spec = CATALOG_BY_KEY.get(prov_key)
+    if not spec or prov_key not in oauth_svc.OAUTH_PROVIDERS:
+        raise HTTPException(400, f"Unsupported 1-click OAuth provider: {prov_key}")
+
+    t0 = time.perf_counter()
+    now = _now()
+    existing = next((c for c in list_all("integrations", ctx) if c.get("provider_key") == prov_key), None)
+    cfg = {"auth_mode": "oauth_sandbox"}
+    if b.shop_domain.strip():
+        try:
+            cfg["shop_domain"] = oauth_svc.normalize_shop_domain(b.shop_domain)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    if existing:
+        conn = existing
+    else:
+        billing.check_quota(ctx, "connectors")
+        raw_wh_secret = "bxwh_" + secrets.token_urlsafe(18)
+        conn = insert(
+            "integrations",
+            ctx,
+            {
+                "provider_key": prov_key,
+                "provider_name": spec["name"],
+                "category": spec["category"],
+                "name": (b.label or f"{spec['name']}").strip(),
+                "config": _encrypt_config(cfg),
+                "sync_mode": "hourly",
+                "next_sync_at": _next_sync_iso("hourly"),
+                "enabled": True,
+                "health": "healthy",
+                "entities_mapped": spec["entities_mapped"],
+                "webhook_secret": encrypt_secret(raw_wh_secret),
+                "last_sync_at": None,
+                "records_synced": 0,
+                "nodes_linked": 0,
+                "edges_linked": 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+
+    table_hint, rows = oauth_svc.sandbox_dataset_for(prov_key)
+    compiled = _compile_connector_records(ctx, conn, table_hint, rows)
+    finished = _now()
+    dur = int((time.perf_counter() - t0) * 1000)
+    distinct_nodes, distinct_edges = _count_connector_links(ctx, conn)
+    conn = update(
+        "integrations",
+        ctx,
+        conn["id"],
+        {
+            "health": "healthy",
+            "last_sync_at": finished,
+            "records_synced": compiled["rows"],
+            "nodes_linked": distinct_nodes,
+            "edges_linked": distinct_edges,
+            "updated_at": finished,
+        },
+    )
+    run = insert(
+        "integration_runs",
+        ctx,
+        {
+            "integration_id": conn["id"],
+            "provider_key": prov_key,
+            "connector_name": conn["name"],
+            "status": "COMPLETED",
+            "trigger": "oauth_1click",
+            "rows_synced": compiled["rows"],
+            "nodes_linked": compiled["nodes"],
+            "edges_linked": compiled["edges"],
+            "graph_version": compiled["version"],
+            "started_at": now,
+            "finished_at": finished,
+            "duration_ms": dur,
+            "error": None,
+        },
+    )
+    auditlog.record(ctx, "integration.oauth_quick_connect", f"integration:{conn['id']}", after={"provider": prov_key, "rows": compiled["rows"]})
+    return {"ok": True, "integration": _sanitize_conn(conn), "graph": compiled, "run": run}
+
+
 @router.post("/oauth/zoho/exchange")
 def zoho_oauth_exchange(b: ZohoExchangeIn, ctx: dict = Depends(get_ctx)):
     """Exchange a short-lived Zoho OAuth grant code immediately on redirect."""
     _require(ctx, "ingest.write")
     import httpx
+    redirect_uri = b.redirect_uri
+    if b.state:
+        try:
+            st = oauth_svc.verify_state(b.state, consume=True)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if (
+            st.get("tenant_id") != str(ctx.get("tenant_id") or "")
+            or st.get("user_id") != str(ctx.get("user_id") or "")
+            or st.get("provider_key") not in (None, "", "zoho_crm")
+        ):
+            raise HTTPException(403, "OAuth state does not match current workspace or provider")
+        redirect_uri = oauth_svc.redirect_uri_for(st.get("return_to") or "/data-sources")
     rows = list_all("integrations", ctx)
     cur = sget("integrations", ctx, b.conn_id) if b.conn_id else next((r for r in rows if r.get("provider_key") == "zoho_crm"), None)
     if not cur:
         raise HTTPException(404, "No Zoho CRM connector configured yet — save Client ID and Secret first.")
+    if cur.get("tenant_id") != ctx.get("tenant_id"):
+        raise HTTPException(403, "Zoho connector does not belong to current workspace")
     cfg = _decrypt_config(cur.get("config") or {})
     cid = (cfg.get("client_id") or "").strip()
     csec = (cfg.get("client_secret") or "").strip()
@@ -1138,7 +1712,7 @@ def zoho_oauth_exchange(b: ZohoExchangeIn, ctx: dict = Depends(get_ctx)):
                 "grant_type": "authorization_code",
                 "client_id": cid,
                 "client_secret": csec,
-                "redirect_uri": b.redirect_uri,
+                "redirect_uri": redirect_uri,
                 "code": b.code.strip(),
             },
         )
@@ -1148,7 +1722,10 @@ def zoho_oauth_exchange(b: ZohoExchangeIn, ctx: dict = Depends(get_ctx)):
     cfg["access_token"] = tok["access_token"]
     if tok.get("refresh_token"):
         cfg["refresh_token"] = tok["refresh_token"]
-    cfg["api_domain"] = tok.get("api_domain") or cfg.get("api_domain") or "https://www.zohoapis.com"
+    api_domain = str(tok.get("api_domain") or "").strip().rstrip("/")
+    if not re.match(r"^https://www\.zohoapis\.(com|eu|in|com\.au|jp|ca|com\.cn)$", api_domain):
+        api_domain = "https://www.zohoapis.com"
+    cfg["api_domain"] = api_domain
     cfg["accounts_url"] = acct
     updated = update("integrations", ctx, cur["id"], {"config": _encrypt_config(cfg), "health": "healthy", "updated_at": _now()})
     auditlog.record(ctx, "integration.oauth", f"integration:{cur['id']}", after={"provider": "zoho_crm", "api_domain": cfg["api_domain"]})
@@ -1228,6 +1805,7 @@ def onboard_apply(b: OnboardApplyIn, ctx: dict = Depends(get_ctx)):
     now = _now()
     mapped_entities = sorted({onboard_svc.ENTITY_ROLE_TO_TYPE[t] for t in b.column_map.values() if t in onboard_svc.ENTITY_ROLE_TO_TYPE})
     if conn is None and b.save_connector:
+        billing.check_quota(ctx, "connectors")
         conn = insert(
             "integrations",
             ctx,
@@ -1241,7 +1819,7 @@ def onboard_apply(b: OnboardApplyIn, ctx: dict = Depends(get_ctx)):
                 "enabled": True,
                 "health": "healthy",
                 "entities_mapped": mapped_entities,
-                "webhook_secret": "bxwh_" + secrets.token_urlsafe(18),
+                "webhook_secret": encrypt_secret("bxwh_" + secrets.token_urlsafe(18)),
                 "last_sync_at": now,
                 "records_synced": 0,
                 "nodes_linked": 0,
@@ -1357,26 +1935,53 @@ def cross_system_lineage(ctx: dict = Depends(get_ctx)):
             systems_summary[s]["nodes"] += 1
             systems_summary[s]["entity_types"].add(n.get("type", "Entity"))
 
-    # Cross-system edges (edges connecting nodes originating from different systems or docs)
+    # Cross-system edges: strictly edges bridging TWO DISTINCT connected systems (never `postgresql → postgresql`).
+    def _node_systems(node: dict) -> set[str]:
+        raw = node.get("source_systems") or []
+        clean = {str(s).strip().lower() for s in raw if str(s).strip()}
+        if clean:
+            return clean
+        # Fall back to normalized doc prefix only when source_systems is empty
+        docs = node.get("source_docs") or []
+        out_s: set[str] = set()
+        for d in docs:
+            ds = str(d)
+            if ds.startswith("connector:"):
+                parts = ds.split(":")
+                if len(parts) >= 2 and parts[1]:
+                    out_s.add(parts[1].strip().lower())
+            elif ds:
+                out_s.add("upload")
+        return out_s or {"core"}
+
     bridges = []
     for e in edges:
         a = node_map.get(e.get("source_node"))
         b = node_map.get(e.get("target_node"))
         if not a or not b:
             continue
-        sa = set(a.get("source_systems") or a.get("source_docs") or ["core"])
-        sb = set(b.get("source_systems") or b.get("source_docs") or ["core"])
-        if sa != sb:
-            bridges.append({
-                "edge_id": e["id"],
-                "relation": e.get("type", "links_to"),
-                "from_node": a.get("name"),
-                "from_type": a.get("type"),
-                "from_system": sorted(sa)[0],
-                "to_node": b.get("name"),
-                "to_type": b.get("type"),
-                "to_system": sorted(sb)[0],
-            })
+        sa = _node_systems(a)
+        sb = _node_systems(b)
+        # Pick a genuinely distinct (from_system, to_system) pair so same-system edges never appear as false bridges.
+        only_a = sorted(sa - sb)
+        only_b = sorted(sb - sa)
+        if not only_a and not only_b:
+            continue
+        from_sys = only_a[0] if only_a else sorted(sa)[0]
+        to_candidates = [x for x in (only_b or sorted(sb)) if x != from_sys]
+        if not to_candidates:
+            continue
+        to_sys = to_candidates[0]
+        bridges.append({
+            "edge_id": e["id"],
+            "relation": e.get("type", "links_to"),
+            "from_node": a.get("name"),
+            "from_type": a.get("type"),
+            "from_system": from_sys,
+            "to_node": b.get("name"),
+            "to_type": b.get("type"),
+            "to_system": to_sys,
+        })
 
     formatted_systems = [
         {**v, "entity_types": sorted(v["entity_types"])}

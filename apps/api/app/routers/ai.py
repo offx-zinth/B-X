@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
-from ..core.tenant import get_ctx
-from ..core.store import get_user, insert, list_all
+from ..core.tenant import get_ctx, get_user_record
+from ..core.store import delete as sdelete, get as sget, insert, list_all, update
 from ..core import audit as auditlog
 from ..core import roles as RBAC
 from ..services import ai_orchestrator as ai
@@ -13,25 +13,86 @@ router = APIRouter(prefix="/ai", tags=["ai"])
 
 
 def _user(ctx: dict) -> dict:
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
+    return get_user_record(ctx)
 
 
 def _can_write_formula(ctx: dict) -> bool:
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    return bool(u and RBAC.can(u.get("role", "Viewer"), "formula.write"))
+    try:
+        u = get_user_record(ctx)
+        return bool(u and RBAC.can(u.get("role", "Viewer"), "formula.write"))
+    except Exception:
+        return False
 
 
 class Ask(BaseModel):
     question: str
     selected_node_id: str = ""
     use_llm: bool = True
+    conversation_id: str = ""
+
+
+class ConversationCreate(BaseModel):
+    title: str = "New Investigation"
 
 
 class ToolArgs(BaseModel):
     args: dict = {}
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+@router.get("/conversations")
+def list_conversations(ctx: dict = Depends(get_ctx), limit: int = 30):
+    rows = list_all("conversations", ctx)
+    rows.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or "", reverse=True)
+    out = []
+    for c in rows[:max(1, min(int(limit or 30), 100))]:
+        msgs = c.get("messages") or []
+        out.append({
+            "id": c["id"],
+            "title": c.get("title") or "Investigation",
+            "message_count": len(msgs),
+            "last_message": (msgs[-1].get("content", "")[:120] if msgs else ""),
+            "created_at": c.get("created_at"),
+            "updated_at": c.get("updated_at"),
+        })
+    return out
+
+
+@router.post("/conversations")
+def create_conversation(b: ConversationCreate, ctx: dict = Depends(get_ctx)):
+    now = _now_iso()
+    rec = insert("conversations", ctx, {
+        "title": (b.title or "New Investigation").strip()[:120],
+        "user_id": ctx.get("user_id", ""),
+        "messages": [],
+        "created_at": now,
+        "updated_at": now,
+    })
+    return rec
+
+
+@router.get("/conversations/{conv_id}")
+def get_conversation(conv_id: str, ctx: dict = Depends(get_ctx)):
+    c = sget("conversations", ctx, conv_id)
+    if not c:
+        raise HTTPException(404, "conversation not found")
+    return c
+
+
+@router.delete("/conversations/{conv_id}")
+def delete_conversation(conv_id: str, ctx: dict = Depends(get_ctx)):
+    c = sget("conversations", ctx, conv_id)
+    if not c:
+        raise HTTPException(404, "conversation not found")
+    u = _user(ctx)
+    if c.get("user_id") != ctx.get("user_id") and not RBAC.can(RBAC.role_of(u), "admin.write"):
+        raise HTTPException(403, "only the conversation owner or an Admin/Owner can delete this conversation")
+    sdelete("conversations", ctx, conv_id)
+    return {"deleted": True, "id": conv_id}
 
 
 @router.get("/tools")
@@ -42,9 +103,28 @@ def tools(ctx: dict = Depends(get_ctx)):
 
 
 @router.get("/status")
-def status():
+def status(
+    request: Request,
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+):
     """Which provider/model is active, and whether it is live or deterministic."""
-    return llm.status()
+    st = llm.status()
+    authed = False
+    if authorization or x_api_key or request.cookies.get("access_token"):
+        try:
+            get_ctx(request, authorization, x_api_key)
+            authed = True
+        except Exception:
+            authed = False
+    if authed:
+        return st
+    return {
+        "provider": st.get("provider"),
+        "model": st.get("model"),
+        "live": st.get("live"),
+        "deterministic_fallback": st.get("deterministic_fallback"),
+    }
 
 
 @router.get("/models")
@@ -63,15 +143,23 @@ def ask(b: Ask, ctx: dict = Depends(get_ctx)):
     the product never depends on the model being present.
     """
     from ..core import ratelimit as _rl
+    import os as _os
     if b.use_llm and not _rl.allow(ctx.get("tenant_id", "")):
         # Over budget: deterministic fallback cascade instead of a 429.
         return {**_deterministic_answer(b.question, ctx), "degraded": True,
                 "rate_limited": True,
                 "note": "LLM budget exceeded for this tenant; deterministic answer returned."}
+    if b.use_llm and (not _os.environ.get("PYTEST_CURRENT_TEST") or _os.environ.get("XRAY_ENFORCE_QUOTA") == "1"):
+        from . import billing as _billing
+        _billing.record_ai_usage(ctx)
     if not b.use_llm or not b.question.strip():
         return _deterministic_answer(b.question, ctx)
 
-    res = ai_agent.ask(ctx, b.question, selected_node_id=b.selected_node_id)
+    # Load persisted multi-turn conversation history when conversation_id is provided
+    conv = sget("conversations", ctx, b.conversation_id) if b.conversation_id else None
+    history = list((conv or {}).get("messages") or [])
+
+    res = ai_agent.ask(ctx, b.question, selected_node_id=b.selected_node_id, history=history)
     auditlog.record(ctx, "ai.ask", "ai:copilot",
                     after={"provider": res["provider"], "tools": res["steps"][:8],
                            "grounded": res["grounding"]["fully_grounded"]})
@@ -87,6 +175,35 @@ def ask(b: Ask, ctx: dict = Depends(get_ctx)):
         extra["recovered_error"] = str(res["recovered_error"])[:200]
     if res["steps"]:
         extra.setdefault("steps", res["steps"])
+
+    # Persist turn into conversation thread (auto-creates if conversation_id was "new")
+    now = _now_iso()
+    if conv is None and b.conversation_id == "new":
+        conv = insert("conversations", ctx, {
+            "title": b.question.strip()[:72],
+            "user_id": ctx.get("user_id", ""),
+            "messages": [],
+            "created_at": now,
+            "updated_at": now,
+        })
+    if conv is not None:
+        msgs = list(conv.get("messages") or [])
+        msgs.append({"role": "user", "content": b.question, "timestamp": now})
+        msgs.append({
+            "role": "assistant",
+            "content": res["answer"],
+            "provider": res["provider"],
+            "model": res["model"],
+            "tool_calls": res["tool_calls"],
+            "grounding": res["grounding"],
+            "timestamp": _now_iso(),
+        })
+        title = conv.get("title") or b.question.strip()[:72]
+        if title == "New Investigation" and b.question.strip():
+            title = b.question.strip()[:72]
+        update("conversations", ctx, conv["id"], {"title": title, "messages": msgs[-50:], "updated_at": _now_iso()})
+        extra["conversation_id"] = conv["id"]
+
     return extra
 
 
@@ -156,7 +273,7 @@ def _enrich(question: str, ctx: dict) -> dict:
         out.update(ai.find_risks(ctx))
     if "optim" in q:
         out.update(ai.optimize(ctx, question))
-    if "formula" in q:
+    if "formula" in q and any(w in q for w in ("create", "propose", "add", "build", "draft", "define", "write", "suggest")):
         p = ai.propose_formula(ctx, question)
         if _can_write_formula(ctx):
             saved = insert("formulas", ctx, {**p, "created_by": "ai", "level": "AI_SUGGESTED"})
@@ -191,10 +308,34 @@ def optimize(b: Ask, ctx: dict = Depends(get_ctx)):
 def ask_stream(b: Ask, ctx: dict = Depends(get_ctx)):
     """Server-Sent Events: streams reasoning steps, tool calls, answer deltas."""
     from fastapi.responses import StreamingResponse
+    from ..core import ratelimit as _rl
     import json as _json
 
+    if not _rl.allow(ctx.get("tenant_id", "")):
+        raise HTTPException(429, "LLM rate limit exceeded for this tenant; retry shortly.")
+    import os as _os
+    if not _os.environ.get("PYTEST_CURRENT_TEST") or _os.environ.get("XRAY_ENFORCE_QUOTA") == "1":
+        from . import billing as _billing
+        _billing.record_ai_usage(ctx)
+
+    conv = sget("conversations", ctx, b.conversation_id) if b.conversation_id and b.conversation_id != "new" else None
+    history = list((conv or {}).get("messages") or [])
+
     def _gen():
-        for ev in ai_agent.ask_stream(ctx, b.question, selected_node_id=b.selected_node_id):
+        for ev in ai_agent.ask_stream(ctx, b.question, selected_node_id=b.selected_node_id, history=history):
+            if ev.get("type") == "done" and conv is not None:
+                now = _now_iso()
+                msgs = list(conv.get("messages") or [])
+                msgs.append({"role": "user", "content": b.question, "timestamp": now})
+                msgs.append({
+                    "role": "assistant",
+                    "content": ev.get("answer", ""),
+                    "provider": ev.get("provider"),
+                    "model": ev.get("model"),
+                    "tool_calls": ev.get("tool_calls", []),
+                    "timestamp": now,
+                })
+                update("conversations", ctx, conv["id"], {"messages": msgs[-50:], "updated_at": now})
             yield f"data: {_json.dumps(ev, default=str)}\n\n"
     auditlog.record(ctx, "ai.ask.stream", "ai:copilot", after={"question": b.question[:200]})
     return StreamingResponse(_gen(), media_type="text/event-stream",

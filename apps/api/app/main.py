@@ -3,20 +3,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-try:
-    from slowapi import Limiter
-    from slowapi.util import get_remote_address
-    from slowapi.errors import RateLimitExceeded
-    _LIMITER = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
-    _HAS_LIMITER = True
-except ImportError:  # local test env without slowapi: degrade to no rate limiting
-    _LIMITER = None
-    _HAS_LIMITER = False
 
-from .routers import auth, ingest, graph, formulas, simulations, ai, dashboard, reports, system, operations, integrations
+from .routers import auth, ingest, graph, formulas, simulations, ai, dashboard, reports, system, operations, integrations, analytics, billing
 from .core.observability import ObservabilityMiddleware
+from .core.ratelimit import RateLimitMiddleware
 from .core.store import backend, store_error
 from .core.config import settings
+from .services import scheduler as _scheduler
 
 # Sentry: release-tagged error monitoring when SENTRY_DSN is set (both API
 # and worker processes share this entrypoint).
@@ -30,31 +23,28 @@ try:
 except Exception:
     pass
 
-limiter = _LIMITER
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.validate_runtime()
-    yield
+    _scheduler.start(interval_seconds=60)
+    try:
+        yield
+    finally:
+        await _scheduler.stop()
 
 
 app = FastAPI(title="Business X-Ray API", version="1.0.0",
               description="Executable operational graph: graph is source of truth, AI orchestrates deterministic engines.",
               docs_url="/docs", openapi_url="/openapi.json", lifespan=lifespan)
 
-if _HAS_LIMITER:
-    from slowapi.errors import RateLimitExceeded
-    app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, lambda req, exc: JSONResponse({"detail": "rate limit exceeded"}, status_code=429))
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Requested-With"],
 )
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(ObservabilityMiddleware)
 
 
@@ -63,7 +53,7 @@ def health():
     be = backend()
     return {"ok": True, "graph": "source-of-truth", "ai": "orchestrator",
             "store": be, "degraded": be != "postgres",
-            "store_error": store_error() or None, "version": "1.0.0"}
+            "store_error": store_error() or None, "scheduler": _scheduler.status(), "version": "1.0.0"}
 
 @app.get("/ready")
 def ready():
@@ -77,7 +67,9 @@ def ready():
 
 
 _ROUTERS = [auth.router, ingest.router, graph.router, formulas.router,
-            simulations.router, ai.router, dashboard.router, reports.router, system.router, operations.router, integrations.router]
+            simulations.router, ai.router, dashboard.router, reports.router,
+            system.router, operations.router, integrations.router,
+            analytics.router, billing.router]
 
 for _r in _ROUTERS:
     app.include_router(_r)

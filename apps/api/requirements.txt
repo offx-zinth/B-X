@@ -2,7 +2,8 @@ fastapi==0.115.*
 uvicorn[standard]==0.30.*
 pydantic==2.*
 pydantic-settings==2.*
-python-jose[cryptography]==3.*
+PyJWT[crypto]==2.*
+cryptography>=42.0
 celery==5.*
 boto3==1.*
 sqlalchemy==2.*

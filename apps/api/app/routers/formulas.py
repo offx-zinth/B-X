@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from ..core.tenant import get_ctx
+from ..core.tenant import get_ctx, get_user_record
 from ..core.store import insert, list_all, update, get, delete as sdelete
 from ..core import audit as auditlog
 from ..core import roles as RBAC
@@ -18,12 +18,7 @@ class FEdit(BaseModel):
 
 
 def _user(ctx: dict) -> dict:
-    from ..core.store import get_user
-    from fastapi import HTTPException
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
+    return get_user_record(ctx)
 
 
 @router.post("/")

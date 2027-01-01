@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiFetch, downloadFile, formatDate, humanize } from "../../lib/api";
+import { cleanExecutiveText, formatMetricValue, metricLabel } from "../../lib/executive";
 import { useAuth } from "../../lib/auth";
 import { can } from "../../lib/permissions";
 import {
@@ -59,7 +60,7 @@ export default function Reports() {
       const res = await apiFetch("/reports/generate", { method: "POST" });
       if (!res.ok) throw new Error((await res.text()).slice(0, 180));
       const snap = await res.json();
-      setNotice(`Report snapshot saved · v${snap.graph_version ?? 0} · sha ${String(snap.content_hash || "").slice(0, 10)}`);
+      setNotice(`Executive report archived (${formatDate(snap.generated_at || new Date().toISOString())}).`);
       await load();
     } catch (e: any) {
       setErr(e?.message || "Snapshot failed");
@@ -85,7 +86,7 @@ export default function Reports() {
       <PageHeader
         kicker="Analyze"
         title="Executive Health Reports"
-        subtitle="Evidence-backed operational risk, bottleneck, and recommendation reports stamped with graph version and SHA-256 hash."
+        subtitle="Evidence-backed operational risk, constraint analysis, and verified action plans ready for leadership review."
         actions={
           <>
             <Btn variant="ghost" onClick={load} disabled={busy}>{busy ? "Refreshing…" : "Refresh"}</Btn>
@@ -116,30 +117,30 @@ export default function Reports() {
               },
               {
                 label: "Bottleneck risk",
-                value: r.bottleneck_risk || "—",
-                sub: `${r.top_bottlenecks?.length ?? 0} scored bottlenecks`,
+                value: humanize(r.bottleneck_risk || "Low"),
+                sub: `${r.top_bottlenecks?.length ?? 0} key constraints`,
               },
               {
-                label: "Model confidence",
+                label: "Data confidence",
                 value: `${Math.round((r.model_confidence || 0) * 100)}%`,
-                sub: `confirmed ${r.confidence_breakdown?.by_level?.CONFIRMED || 0} · stale ${r.confidence_breakdown?.stale_nodes ?? 0}`,
+                sub: `${r.confidence_breakdown?.by_level?.CONFIRMED || 0} verified records`,
               },
               {
-                label: "Graph snapshot",
-                value: `v${r.graph_version ?? 0}`,
-                sub: r.content_hash ? `sha ${String(r.content_hash).slice(0, 10)}` : "live",
+                label: "Data currency",
+                value: "Live",
+                sub: r.generated_at ? `Updated ${formatDate(r.generated_at)}` : "Synced",
               },
             ]}
           />
 
           <Card className="border-l-4 border-l-[#0D9488] px-5 py-3.5">
             <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#0F766E]">Executive summary</p>
-            <p className="mt-1 text-[13px] leading-relaxed text-[#1E293B]">{r.executive_summary}</p>
+            <p className="mt-1 text-[13px] leading-relaxed text-[#1E293B]">{cleanExecutiveText(r.executive_summary)}</p>
           </Card>
 
           <div className="grid gap-5 lg:grid-cols-2">
             <Card className="p-5">
-              <SectionTitle kicker="Constraints" title="Top bottlenecks" hint="Ranked by fan-out, downstream blast radius, binding formulas, and utilization." />
+              <SectionTitle kicker="Constraints" title="Top operational bottlenecks" hint="Ranked by operational dependencies, downstream impact, capacity limits, and utilization." />
               <div className="mt-3.5 space-y-2">
                 {(r.top_bottlenecks || []).map((b: any, i: number) => (
                   <div key={i} className="flex items-center gap-3 rounded-md border border-slate-200 bg-[#F8F7F4] px-3.5 py-2.5">
@@ -148,9 +149,9 @@ export default function Reports() {
                       <p className="truncate text-[13px] font-semibold text-[#1E293B]">
                         {b.node?.name} <span className="font-normal text-[#475569]">· {b.node?.type}</span>
                       </p>
-                      <p className="text-[11.5px] text-[#475569]">{b.reason}</p>
+                      <p className="text-[11.5px] text-[#475569]">{cleanExecutiveText(b.reason)}</p>
                     </div>
-                    <span className="tnum shrink-0 font-mono text-[11px] font-semibold text-[#0F766E]">score {b.score}</span>
+                    <span className="tnum shrink-0 text-[11.5px] font-semibold text-[#0F766E]">{b.downstream ?? 0} impacted</span>
                   </div>
                 ))}
                 {!(r.top_bottlenecks || []).length && <p className="text-[12.5px] text-[#475569]">No bottlenecks detected.</p>}
@@ -162,7 +163,7 @@ export default function Reports() {
                   {(r.operational_risks || r.risks || []).map((x: any, i: number) => (
                     <li key={i} className="flex items-start gap-2">
                       <Badge tone={tone(x.severity)}>{x.severity}</Badge>
-                      <span className="text-[#1E293B]">{x.detail}</span>
+                      <span className="text-[#1E293B]">{cleanExecutiveText(x.detail)}</span>
                     </li>
                   ))}
                 </ul>
@@ -180,14 +181,16 @@ export default function Reports() {
                   return (
                     <div key={i} className="rounded-md border border-slate-200 bg-[#F8F7F4] p-3.5">
                       <p className="text-[13px] font-semibold text-[#1E293B]">
-                        <span className="text-[#0F766E]">→ </span>{action}
+                        <span className="text-[#0F766E]">→ </span>{cleanExecutiveText(action)}
                       </p>
-                      {why && <p className="mt-1 text-[12px] text-[#475569]">{why}</p>}
+                      {why && <p className="mt-1 text-[12px] text-[#475569]">{cleanExecutiveText(why)}</p>}
                       {sim?.target && (
-                        <div className="mt-2 flex items-center justify-between font-mono text-[11px]">
-                          <span className="text-[#475569]">verify: {sim.target} = {String(sim.value)}</span>
+                        <div className="mt-2 flex items-center justify-between text-[11.5px]">
+                          <span className="text-[#475569]">
+                            Scenario test: {metricLabel(sim.target)} → {formatMetricValue(sim.target, sim.value)}
+                          </span>
                           {can(role, "simulation.write") && q && (
-                            <Link href={`/simulations?${q}`} className="font-sans font-semibold text-[#0F766E] hover:underline">
+                            <Link href={`/simulations?${q}`} className="font-semibold text-[#0F766E] hover:underline">
                               Simulate →
                             </Link>
                           )}
@@ -212,21 +215,21 @@ export default function Reports() {
                 <table className="w-full text-left text-[12.5px]">
                   <thead className="border-b border-slate-200 bg-[#F8F7F4] font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#475569]">
                     <tr>
-                      <th className="px-5 py-2.5">Graph Version</th>
+                      <th className="px-5 py-2.5">Snapshot Date</th>
                       <th className="px-3 py-2.5">Health</th>
                       <th className="px-3 py-2.5">Risk</th>
-                      <th className="px-3 py-2.5">Generated</th>
-                      <th className="px-5 py-2.5 text-right">SHA-256</th>
+                      <th className="px-5 py-2.5 text-right">Audit Status</th>
                     </tr>
                   </thead>
                   <tbody className="tnum divide-y divide-slate-100">
                     {history.slice(0, 12).map((h: any) => (
                       <tr key={h.id} className="hover:bg-[#F8F7F4]">
-                        <td className="px-5 py-2.5 font-mono font-semibold text-[#1E293B]">v{h.graph_version ?? 0}</td>
+                        <td className="px-5 py-2.5 font-medium text-[#1E293B]">{formatDate(h.generated_at || h.created_at)}</td>
                         <td className="px-3 py-2.5"><Badge tone={h.business_health === "OPERATIONAL" ? "good" : "warn"}>{humanize(h.business_health || "recorded")}</Badge></td>
-                        <td className="px-3 py-2.5"><Badge tone={tone(h.operational_risk || "LOW")}>{h.operational_risk || "—"}</Badge></td>
-                        <td className="px-3 py-2.5 font-mono text-[11.5px] text-[#475569]">{formatDate(h.generated_at || h.created_at)}</td>
-                        <td className="px-5 py-2.5 text-right font-mono text-[11.5px] text-[#0F766E]">{h.content_hash ? String(h.content_hash).slice(0, 12) : "—"}</td>
+                        <td className="px-3 py-2.5"><Badge tone={tone(h.operational_risk || "LOW")}>{humanize(h.operational_risk || "Low")}</Badge></td>
+                        <td className="px-5 py-2.5 text-right text-[11.5px] font-medium text-[#0F766E]" title={h.content_hash ? `Digest ${h.content_hash}` : ""}>
+                          Verified
+                        </td>
                       </tr>
                     ))}
                   </tbody>

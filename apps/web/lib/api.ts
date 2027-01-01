@@ -1,17 +1,9 @@
 export const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-function storedToken(): string {
-  if (typeof window === "undefined") return "";
-  const raw = localStorage.getItem("xray_session") || localStorage.getItem("xray_token") || "";
-  const token = raw.startsWith("{")
-    ? (() => { try { return JSON.parse(raw).token || ""; } catch { return ""; } })()
-    : raw;
-  return token || "";
-}
-
 export function headers(): Record<string, string> {
-  const token = storedToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  // Browser requests authenticate strictly via HttpOnly cookies (`credentials: "include"`).
+  // Zero JWTs are stored in localStorage to eliminate XSS token theft.
+  return {};
 }
 
 let refreshPromise: Promise<boolean> | null = null;
@@ -20,20 +12,7 @@ async function tryRefreshSession(): Promise<boolean> {
   if (typeof window === "undefined") return false;
   if (!refreshPromise) {
     refreshPromise = fetch(`${API}/auth/refresh`, { method: "POST", credentials: "include" })
-      .then(async r => {
-        if (!r.ok) return false;
-        const j = await r.json().catch(() => null);
-        if (j?.access_token) {
-          try {
-            const raw = localStorage.getItem("xray_session");
-            const prev = raw && raw.startsWith("{") ? JSON.parse(raw) : {};
-            const next = { ...prev, token: j.access_token };
-            localStorage.setItem("xray_session", JSON.stringify(next));
-            localStorage.setItem("xray_token", j.access_token);
-          } catch {}
-        }
-        return true;
-      })
+      .then(r => r.ok)
       .catch(() => false)
       .finally(() => { refreshPromise = null; });
   }
@@ -43,9 +22,11 @@ async function tryRefreshSession(): Promise<boolean> {
 function redirectToLogin() {
   if (typeof window === "undefined") return;
   if (window.location.pathname.startsWith("/login") || window.location.pathname.startsWith("/signup")) return;
-  localStorage.removeItem("xray_session");
-  localStorage.removeItem("xray_token");
-  document.cookie = "xray_session=; path=/; Max-Age=0";
+  try {
+    sessionStorage.removeItem("bx_session_meta");
+    localStorage.removeItem("xray_session");
+    localStorage.removeItem("xray_token");
+  } catch {}
   const next = encodeURIComponent(window.location.pathname + window.location.search);
   window.location.href = `/login?next=${next}`;
 }
@@ -55,7 +36,7 @@ export async function apiFetch(path: string, opts: RequestInit = {}): Promise<Re
     fetch(`${API}${path}`, {
       ...opts,
       credentials: "include",
-      headers: { ...headers(), ...((opts.headers as Record<string, string>) || {}) },
+      headers: { ...((opts.headers as Record<string, string>) || {}) },
     });
   let r = await doFetch();
   if (r.status === 401) {

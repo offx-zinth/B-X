@@ -61,8 +61,10 @@ def test_production_readiness_requires_postgres(monkeypatch):
 
     monkeypatch.setattr(settings, "ENV", "production")
     monkeypatch.setattr(settings, "JWT_SECRET", "s" * 32)
+    monkeypatch.setattr(settings, "SECRET_ENCRYPTION_KEY", "e" * 32)
     monkeypatch.setattr(settings, "COOKIE_SECURE", True)
     monkeypatch.setattr(settings, "ALLOWED_ORIGINS", "https://app.example.com")
+    monkeypatch.setattr(settings, "APP_URL", "https://app.example.com")
     monkeypatch.setattr(settings, "DATABASE_URL", "postgresql://xray_app:secret@db/xray")
     monkeypatch.setattr(main, "backend", lambda: "memory")
     with TestClient(app) as client:

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>B-X Nexus — Brand Kit (Light Neutral + Navy / Royal Blue)</title>
+<style>
+  :root{--navy:#1E3A8A;--royal:#2563EB;--neutral:#F5F6F8;--grey:#475569}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Inter',system-ui,sans-serif;background:var(--neutral);color:var(--grey);padding:40px}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;max-width:1200px;margin:auto}
+  .panel{border-radius:12px;padding:28px;min-height:220px;display:flex;flex-direction:column;justify-content:space-between;position:relative;overflow:hidden}
+  .p-navy{background:var(--navy);color:#fff}
+  .p-royal{background:var(--royal);color:#fff}
+  .p-neutral{background:#fff;color:var(--grey);border:1px solid #e2e8f0}
+  .p-grey{background:var(--grey);color:#fff}
+  .label{font-size:11px;letter-spacing:.12em;text-transform:uppercase;opacity:.7;margin-bottom:12px}
+  h1{font-size:40px;font-weight:700;letter-spacing:-.02em;color:var(--navy)}
+  h2{font-size:22px;font-weight:600}
+  .swatch{width:60px;height:60px;border-radius:8px;border:1px solid rgba(0,0,0,.1)}
+  .row{display:flex;gap:12px;align-items:center}
+  .mark{width:72px;height:72px;border:2px solid var(--royal);border-radius:12px;display:grid;place-items:center;font-weight:700;font-size:28px;color:var(--royal)}
+  .chip{display:inline-block;padding:6px 12px;border-radius:999px;border:1px solid currentColor;font-size:12px;margin:4px}
+  .tagline{font-size:34px;font-weight:700;line-height:1.1}
+  .num{position:absolute;bottom:12px;right:16px;font-size:11px;opacity:.5}
+  footer{max-width:1200px;margin:40px auto 0;text-align:center;opacity:.5;font-size:12px;color:var(--grey)}
+</style>
+</head>
+<body>
+<h1 style="text-align:center;margin-bottom:8px">B-X Nexus</h1>
+<p style="text-align:center;opacity:.6;margin-bottom:40px">Brand Identity Kit — Light Neutral + Navy / Royal Blue (Neutral 60 · Navy 30 · Royal 10)</p>
+<div class="grid">
+  <div class="panel p-navy"><div><div class="label">01 — Logo Cover</div><div class="mark" style="border-color:#fff;color:#fff">B-X</div></div><div><h2 style="color:#fff">B-X Nexus</h2><p style="opacity:.7;margin-top:6px">Insight, connected.</p></div><span class="num">01</span></div>
+  <div class="panel p-neutral"><div class="label">02 — Logo Construction</div><div style="display:grid;place-items:center;flex:1"><svg width="120" height="120" viewBox="0 0 120 120"><line x1="60" y1="10" x2="60" y2="110" stroke="#1E3A8A" stroke-width="2"/><line x1="10" y1="60" x2="110" y2="60" stroke="#1E3A8A" stroke-width="2"/><circle cx="60" cy="60" r="8" fill="#2563EB"/><text x="20" y="35" fill="#475569" font-size="28" font-weight="700">B</text><text x="82" y="95" fill="#475569" font-size="28" font-weight="700">X</text></svg></div><span class="num">02</span></div>
+  <div class="panel p-navy"><div class="label">03 — Digital Application</div><div style="background:#1e3a8a;border-radius:8px;padding:12px;font-family:monospace;font-size:12px;border:1px solid rgba(255,255,255,.2)"><div style="opacity:.6;margin-bottom:8px">app.bxnexus.io/dashboard</div><div class="row"><span class="chip" style="border-color:#fff;color:#fff">Revenue</span><span class="chip">Churn</span><span class="chip">NPS</span></div></div><span class="num">03</span></div>
+  <div class="panel p-royal"><div class="label">04 — Brand Essence</div><div class="tagline">Insight,<br>connected.</div><span class="num">04</span></div>
+  <div class="panel p-neutral"><div class="label">05 — Color System</div><div class="row" style="flex-wrap:wrap"><div><div class="swatch" style="background:#F5F6F8;border:1px solid #cbd5e1"></div><p style="font-size:11px;margin-top:6px">#F5F6F8 · 60%</p></div><div><div class="swatch" style="background:#1E3A8A"></div><p style="font-size:11px;margin-top:6px">#1E3A8A · 30%</p></div><div><div class="swatch" style="background:#2563EB"></div><p style="font-size:11px;margin-top:6px">#2563EB · 10%</p></div></div><span class="num">05</span></div>
+  <div class="panel p-neutral"><div class="label">06 — Typography</div><div style="font-size:48px;font-weight:700;color:var(--navy)">Aa</div><div style="font-family:monospace;font-size:14px;opacity:.8">JetBrains Mono — 0123456789</div><span class="num">06</span></div>
+  <div class="panel p-royal"><div class="label">07 — Physical Application</div><div style="background:var(--navy);color:#fff;padding:16px;border-radius:8px"><strong>B-X Nexus</strong><br><span style="opacity:.7;font-size:12px">hello@bxnexus.io</span></div><span class="num">07</span></div>
+  <div class="panel p-navy"><div class="label">08 — Image Direction</div><div style="background:linear-gradient(135deg,#1E3A8A,#2563EB);border-radius:8px;height:100px;display:grid;place-items:center;color:#fff;font-size:12px;letter-spacing:.1em">ABSTRACT DATA NETWORK</div><span class="num">08</span></div>
+  <div class="panel p-neutral"><div class="label">09 — System Detail</div><div class="row" style="flex-wrap:wrap"><span class="chip" style="border-color:#2563EB;color:#2563EB">Active</span><span class="chip">Filter</span><span class="chip">Export</span><span class="chip">Share</span></div><span class="num">09</span></div>
+</div>
+<footer>B-X Nexus Brand Kit · Light Neutral + Navy/Royal Blue · Neutral 60 · Navy 30 · Royal 10</footer>
+</body>
+</html>

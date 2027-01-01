@@ -35,7 +35,13 @@ class DeterministicClient(LLMClient):
         question = ""
         for m in (messages or []):
             if m.get("role") == "user":
-                question = str(m.get("content", ""))
+                raw = str(m.get("content", ""))
+                # Extract only the actual user Question line, never match keywords inside GRAPH CONTEXT!
+                if "GRAPH CONTEXT" in raw:
+                    raw = raw.split("GRAPH CONTEXT", 1)[0]
+                if raw.startswith("Question:"):
+                    raw = raw[len("Question:"):]
+                question = raw.strip()
                 break
         plan = self._plan(question, {t.name for t in tools or []})
         if not plan:
@@ -68,6 +74,17 @@ class DeterministicClient(LLMClient):
                     ("find_dependencies", {"node_type": "Supplier"}),
                     ("explain_simulation", {"changes": [{"target": "Supplier.capacity", "value": 0}],
                                             "duration_days": 14})]
+
+        # Single-source-of-truth financial & stock cover ledger queries
+        if "get_financial_ledger" in available:
+            if any(w in ql for w in ("unpaid", "receivable", "overdue", "balance", "ar ", "who owes")):
+                return [("get_financial_ledger", {"category": "unpaid_ar"})]
+            if any(w in ql for w in ("margin", "profit", "cogs", "gross")):
+                return [("get_financial_ledger", {"category": "margin"})]
+            if any(w in ql for w in ("stock cover", "days of cover", "low stock", "inventory cover", "run out")):
+                return [("get_financial_ledger", {"category": "stock_cover"})]
+            if any(w in ql for w in ("total revenue", "collected revenue", "booked revenue", "billed revenue")):
+                return [("get_financial_ledger", {"category": "revenue"})]
 
         # "What is / how much is X" is a READ, never a formula proposal.
         asking_value = any(p in ql for p in

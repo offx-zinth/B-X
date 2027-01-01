@@ -1,11 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from ..core.tenant import get_ctx
+from ..core.tenant import get_ctx, get_user_record
 from ..core.store import insert, list_all, get as sget, update, delete as sdelete
 from ..core import audit as auditlog
 from ..core import roles as RBAC
 from ..core import versions as ver
 from ..services import simulation as sim
+from ..services import formula_engine as bfl
 import time
 from datetime import datetime, timezone
 
@@ -45,15 +46,6 @@ TEMPLATES = [
 ]
 
 
-def _user(ctx: dict) -> dict:
-    from ..core.store import get_user
-    from fastapi import HTTPException
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        raise HTTPException(401, "unknown user")
-    return u
-
-
 def _applicable_templates(ctx: dict) -> list[dict]:
     """Templates filtered strictly to refs that exist in THIS tenant's live graph."""
     from ..services import simulation as _sim
@@ -90,7 +82,7 @@ def _applicable_templates(ctx: dict) -> list[dict]:
                 "changes": [{"target": tgt, "value": adj_val}],
                 "applicable": True,
                 "current_value": cur_val,
-                "why": f"{tgt} is live in this workspace (current: {cur_val if cur_val is not None else 'formula'})",
+                "why": f"Live workspace baseline: {cur_val:g}" if isinstance(cur_val, (int, float)) else "Active operational driver",
             })
             seen_targets.add(tgt)
     if not out and nodes:
@@ -139,13 +131,25 @@ def templates_full(ctx: dict = Depends(get_ctx)):
 
 @router.post("/run")
 def run(b: SimIn, ctx: dict = Depends(get_ctx)):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     t0 = time.perf_counter()
     if b.duration_days < 1 or b.duration_days > 365:
         raise HTTPException(400, "duration_days must be 1..365")
     for ch in b.changes:
         if "." not in (ch.get("target") or ""):
             raise HTTPException(400, f"change target must be Type.property, got {ch}")
+    for ov in b.formula_overrides or []:
+        if not isinstance(ov, dict):
+            raise HTTPException(400, "formula override must be an object")
+        target = str(ov.get("target") or "")
+        expr = str(ov.get("expression") or "")
+        if "." not in target:
+            raise HTTPException(400, f"formula override target must be Type.property, got {target}")
+        if not expr.strip():
+            raise HTTPException(400, f"formula override for {target} has an empty expression")
+        verdict = bfl.validate_expression(expr)
+        if not verdict.get("ok"):
+            raise HTTPException(400, f"invalid formula override for {target}: {verdict.get('error')}")
     nodes = list_all("nodes", ctx); edges = list_all("edges", ctx)
     # Governance: ONLY approved/active formulas may ever execute in simulations
     formulas = [f for f in list_all("formulas", ctx) if f.get("status") in ("approved", "active")]
@@ -173,6 +177,7 @@ def run(b: SimIn, ctx: dict = Depends(get_ctx)):
                                           "duration_ms": int((time.perf_counter() - t0) * 1000),
                                           "results": {"deltas": res.get("deltas"),
                                                       "comparison": res.get("comparison"),
+                                                      "financial_impact": res.get("financial_impact"),
                                                       "changes": b.changes, "error": err}})
     try:
         from ..core.observability import observe_simulation
@@ -193,7 +198,7 @@ def list_scenarios(ctx: dict = Depends(get_ctx)):
 
 @router.post("/scenarios")
 def create_scenario(b: ScenarioIn, request: Request, ctx: dict = Depends(get_ctx)):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     base_ver = b.base_graph_version or ver.current_version(ctx)
     rec = insert("scenarios", ctx, {
         "name": b.name,
@@ -212,7 +217,7 @@ def create_scenario(b: ScenarioIn, request: Request, ctx: dict = Depends(get_ctx
 
 @router.patch("/scenarios/{scenario_id}")
 def patch_scenario(scenario_id: str, b: ScenarioIn, ctx: dict = Depends(get_ctx)):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     sc = sget("scenarios", ctx, scenario_id)
     if not sc:
         raise HTTPException(404, "scenario not found")
@@ -230,7 +235,7 @@ def patch_scenario(scenario_id: str, b: ScenarioIn, ctx: dict = Depends(get_ctx)
 
 @router.delete("/scenarios/{scenario_id}")
 def delete_scenario(scenario_id: str, ctx: dict = Depends(get_ctx)):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     ok = sdelete("scenarios", ctx, scenario_id)
     if not ok:
         raise HTTPException(404, "scenario not found")
@@ -252,6 +257,7 @@ def history(ctx: dict = Depends(get_ctx), limit: int = 50, offset: int = 0):
                     "changes": sc.get("changes", res.get("changes", [])),
                     "base_graph_version": sc.get("base_graph_version"),
                     "duration_days": sc.get("duration_days"),
+                    "financial_impact": res.get("financial_impact") or (res.get("comparison") or {}).get("financial_impact"),
                     "delta_fields": len(deltas),
                     "top_deltas": list(deltas.keys())[:5]})
     return out

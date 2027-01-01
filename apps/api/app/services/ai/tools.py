@@ -15,6 +15,7 @@ Hard rules enforced here:
 from __future__ import annotations
 from ...core import audit as auditlog
 from ...core import roles as RBAC
+from ...core.tenant import get_user_record
 from ...services import ai_orchestrator as impl
 from ...services.llm.base import ToolSpec
 from .schemas import (schema_of, QueryGraphArgs, InspectNodeArgs, TracePathArgs,
@@ -130,15 +131,45 @@ def _sanitize_args(name: str, args: dict) -> str | None:
     return None
 
 
-def _user(ctx: dict) -> dict:
-    from ...core.store import get_user
-    u = get_user(ctx.get("tenant_id", ""), ctx.get("user_id", ""))
-    if not u:
-        return {"role": "Viewer"}
-    return u
-
-
 # ------------------------------------------------------------- read tools --
+
+@tool(
+    "get_financial_ledger",
+    "Canonical reconciled business ledger (single source of truth matching Dashboard & Analytics): Revenue, Unpaid AR by customer & invoice, Gross Margin & costs, and Stock Cover with line-item proof. Always use this tool for revenue, unpaid balance, receivables, invoices, margin, cost, or stock cover questions.",
+    {
+        "type": "object",
+        "properties": {
+            "category": {
+                "type": "string",
+                "description": "all | revenue | unpaid_ar | margin | stock_cover",
+            }
+        },
+    },
+)
+def get_financial_ledger(ctx: dict, category: str = "all"):
+    from ...services import ledger as ledger_svc
+    led = ledger_svc.build_ledger(ctx)
+    cat = (category or "all").strip().lower()
+    currency = led.get("currency", "USD")
+    if cat == "revenue":
+        return {"category": cat, "currency": currency, "kpis": led["kpis"], "revenue": {**led["revenue"], "line_items": led["revenue"]["line_items"][:15]}}
+    if cat in ("unpaid_ar", "ar", "receivables", "balance", "unpaid"):
+        return {"category": cat, "currency": currency, "kpis": led["kpis"], "unpaid_ar": {**led["unpaid_ar"], "by_customer": led["unpaid_ar"]["by_customer"][:12], "line_items": led["unpaid_ar"]["line_items"][:15]}}
+    if cat in ("margin", "profit", "cost"):
+        return {"category": cat, "currency": currency, "kpis": led["kpis"], "margin": {**led["margin"], "line_items": led["margin"]["line_items"][:15]}}
+    if cat in ("stock_cover", "inventory", "stock"):
+        return {"category": cat, "currency": currency, "kpis": led["kpis"], "stock_cover": {**led["stock_cover"], "line_items": led["stock_cover"]["line_items"][:15]}}
+    return {
+        "category": cat,
+        "currency": currency,
+        "kpis": led["kpis"],
+        "revenue_items": led["revenue"]["line_items"][:8],
+        "unpaid_ar_by_customer": led["unpaid_ar"]["by_customer"][:8],
+        "margin": {k: v for k, v in led["margin"].items() if k != "line_items"},
+        "cost_items": led["margin"]["line_items"][:6],
+        "stock_cover_critical": led["stock_cover"]["line_items"][:8],
+    }
+
 
 @tool("query_graph", "Find graph nodes whose type or name matches a query. Use this to locate entities before asking about them.",
       schema_of(QueryGraphArgs))
@@ -244,7 +275,7 @@ def explain_simulation(ctx: dict, changes: list, duration_days: int = 14):
       schema_of(CreateFormulaArgs),
       action="formula.write")
 def create_formula(ctx: dict, goal: str):
-    RBAC.require(_user(ctx), "formula.write")
+    RBAC.require(get_user_record(ctx), "formula.write")
     from ...core.store import insert
     p = impl.propose_formula(ctx, goal)
     saved = insert("formulas", ctx, {**p, "created_by": "ai", "level": "AI_SUGGESTED"})
@@ -262,7 +293,7 @@ def validate_formula(ctx: dict, target: str, expression: str):
       schema_of(CreateScenarioArgs),
       action="simulation.write")
 def create_scenario(ctx: dict, name: str, changes: list = None, duration_days: int = 14):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     sc = impl.create_scenario(ctx, name, changes or [], int(duration_days or 14))
     return {"scenario": sc, "status": "draft",
             "notice": "Draft only. Nothing is executed until a human runs it."}
@@ -275,7 +306,7 @@ def create_scenario(ctx: dict, name: str, changes: list = None, duration_days: i
        "required": ["scenario_id", "patch"]},
       action="simulation.write")
 def modify_scenario(ctx: dict, scenario_id: str, patch: dict):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     return impl.modify_scenario(ctx, scenario_id, patch or {})
 
 
@@ -287,7 +318,7 @@ def modify_scenario(ctx: dict, scenario_id: str, patch: dict):
        "required": ["changes"]},
       action="simulation.write")
 def run_simulation(ctx: dict, changes: list, duration_days: int = 14):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     res = impl.run_simulation(ctx, changes or [], duration_days=int(duration_days or 14))
     return {"deltas": res.get("deltas", {}), "comparison": res.get("comparison", {}),
             "timeline_days": len(res.get("timeline", []))}
@@ -301,7 +332,7 @@ def run_simulation(ctx: dict, changes: list, duration_days: int = 14):
        "required": ["a_changes", "b_changes"]},
       action="simulation.write")
 def compare_simulations(ctx: dict, a_changes: list, b_changes: list, duration_days: int = 14):
-    RBAC.require(_user(ctx), "simulation.write")
+    RBAC.require(get_user_record(ctx), "simulation.write")
     return impl.compare_simulations(ctx, a_changes or [], b_changes or [])
 
 

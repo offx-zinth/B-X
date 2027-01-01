@@ -5,6 +5,13 @@ import Link from "next/link";
 import { Play, Plus, Trash } from "@phosphor-icons/react";
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { apiFetch, emitShellRefresh, formatDate, formatNum } from "../../lib/api";
+import {
+  addCalendarDaysLabel,
+  formatChangeSummary,
+  formatMetricValue,
+  formatMoney,
+  metricLabel,
+} from "../../lib/executive";
 import { useAuth } from "../../lib/auth";
 import { can } from "../../lib/permissions";
 import {
@@ -134,7 +141,7 @@ function SimsInner() {
     const deltas = out?.result?.deltas || {};
     const topStr = Object.entries(deltas)
       .slice(0, 3)
-      .map(([k, v]: any) => `${k} ${v.percentage_change > 0 ? "+" : ""}${v.percentage_change}%`)
+      .map(([k, v]: any) => `${metricLabel(k)} ${v.percentage_change > 0 ? "+" : ""}${v.percentage_change}%`)
       .join(", ");
     const res = await apiFetch("/operations/workflows", {
       method: "POST",
@@ -158,16 +165,17 @@ function SimsInner() {
 
   const deltas = out?.result?.deltas ? Object.entries(out.result.deltas) : [];
   const comp = out?.result?.comparison || {};
+  const fi = out?.result?.financial_impact || comp?.financial_impact || null;
   const chartData = useMemo(() => {
     const tl: any[] = out?.result?.timeline || [];
     const btl: any[] = out?.result?.baseline_timeline || [];
     if (!chartMetric || !tl.length) return [];
     return tl.map((row, idx) => ({
-      day: `D${row._day ?? idx}`,
+      day: row.date_label || addCalendarDaysLabel(fi?.start_date, row._day ?? idx),
       baseline: Number((btl[idx]?.[chartMetric] ?? out?.result?.baseline?.[chartMetric] ?? 0).toFixed?.(2) ?? 0),
       scenario: Number((row[chartMetric] ?? 0).toFixed?.(2) ?? 0),
     }));
-  }, [out, chartMetric]);
+  }, [out, chartMetric, fi]);
 
   const inputCls = "w-full rounded-md border border-slate-300 bg-[#F8F7F4] px-2.5 py-1.5 text-[12.5px] text-[#1E293B] outline-none focus:border-[#0D9488] focus:bg-white";
 
@@ -175,8 +183,8 @@ function SimsInner() {
     <main className="mx-auto max-w-[1440px] space-y-5 px-6 py-5">
       <PageHeader
         kicker="Decide"
-        title="Deterministic Simulation Lab"
-        subtitle="Test hypothetical disruptions on an isolated copy of your operating graph. Live operational data is never mutated."
+        title="Business Scenario Simulator"
+        subtitle="Test operational disruptions and pricing or capacity shifts safely before acting. Shows projected dollar impact and exact impact dates."
         actions={
           <Link href="/scenario-comparison" className="btn rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[12.5px] font-semibold text-[#1E293B] hover:border-teal-300">
             Compare runs →
@@ -195,7 +203,7 @@ function SimsInner() {
       <div className="grid gap-5 lg:grid-cols-[380px_minmax(0,1fr)]">
         <div className="space-y-5">
           <Card className="p-5">
-            <SectionTitle kicker="Scenario builder" title="Configure shock variables" hint="Select any live Type.property from your connected systems." />
+            <SectionTitle kicker="Scenario builder" title="Configure what-if assumptions" hint="Select any live business driver from your connected systems." />
             <div className="mt-3.5 space-y-3">
               <label className="block text-[11.5px] font-semibold text-[#1E293B]">
                 Scenario name
@@ -204,14 +212,14 @@ function SimsInner() {
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11.5px] font-semibold text-[#1E293B]">Variable overrides</span>
+                  <span className="text-[11.5px] font-semibold text-[#1E293B]">Business drivers to adjust</span>
                   {can(role, "simulation.write") && (
                     <button
                       type="button"
                       onClick={() => setChanges(c => [...c, { target: propsList[0]?.target || "Supplier.capacity", value: "0" }])}
                       className="inline-flex items-center gap-1 font-mono text-[10.5px] font-semibold text-[#0F766E] hover:underline"
                     >
-                      <Plus size={11} weight="bold" /> Add variable
+                      <Plus size={11} weight="bold" /> Add driver
                     </button>
                   )}
                 </div>
@@ -222,19 +230,21 @@ function SimsInner() {
                         value={ch.target}
                         onChange={e => setChanges(arr => arr.map((x, i) => (i === idx ? { ...x, target: e.target.value } : x)))}
                         disabled={!can(role, "simulation.write")}
-                        className={`${inputCls} font-mono text-[11.5px]`}
+                        className={`${inputCls} text-[12px]`}
                       >
-                        {!propsList.some(p => p.target === ch.target) && <option value={ch.target}>{ch.target}</option>}
+                        {!propsList.some(p => p.target === ch.target) && <option value={ch.target}>{metricLabel(ch.target)}</option>}
                         {propsList.map(p => (
-                          <option key={p.target} value={p.target}>{p.target} ({formatNum(p.current_value)})</option>
+                          <option key={p.target} value={p.target}>
+                            {metricLabel(p.target)} (now {formatMetricValue(p.target, p.current_value)})
+                          </option>
                         ))}
                       </select>
                     ) : (
                       <input
                         value={ch.target}
                         onChange={e => setChanges(arr => arr.map((x, i) => (i === idx ? { ...x, target: e.target.value } : x)))}
-                        placeholder="Supplier.capacity"
-                        className={`${inputCls} font-mono text-[11.5px]`}
+                        placeholder="Supplier supply capacity"
+                        className={`${inputCls} text-[12px]`}
                         disabled={!can(role, "simulation.write")}
                       />
                     )}
@@ -255,17 +265,17 @@ function SimsInner() {
               </div>
 
               <label className="block text-[11.5px] font-semibold text-[#1E293B]">
-                Simulation horizon (days)
+                Forecast window (days)
                 <input value={days} onChange={e => setDays(e.target.value)} type="number" min={1} max={365} className={`${inputCls} tnum mt-1 font-mono`} disabled={!can(role, "simulation.write")} />
               </label>
 
               <Btn onClick={() => run()} disabled={busy || !can(role, "simulation.write")} className="w-full py-2">
-                <Play size={13} weight="fill" /> {busy ? "Simulating…" : "Run deterministic simulation"}
+                <Play size={13} weight="fill" /> {busy ? "Simulating…" : "Run scenario forecast"}
               </Btn>
             </div>
 
             <div className="mt-5 border-t border-slate-200 pt-4">
-              <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Workspace templates</p>
+              <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Quick stress tests</p>
               <div className="mt-2 space-y-1.5">
                 {templates.map(t => (
                   <button
@@ -276,38 +286,48 @@ function SimsInner() {
                     className="w-full rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-left text-[12px] transition-colors hover:border-teal-300 hover:bg-[#F0FDFA] disabled:opacity-40"
                   >
                     <span className="font-semibold text-[#1E293B]">{t.name}</span>
-                    {t.why && <span className="mt-0.5 block font-mono text-[10.5px] text-[#475569]">{t.why}</span>}
+                    {t.changes?.[0] && (
+                      <span className="mt-0.5 block text-[11px] text-[#475569]">
+                        {formatChangeSummary(t.changes)}
+                      </span>
+                    )}
                   </button>
                 ))}
                 {templates.length === 0 && (
-                  <p className="text-[12px] text-[#475569]">Pick any live metric above to define a custom scenario.</p>
+                  <p className="text-[12px] text-[#475569]">Pick any live business driver above to run a forecast.</p>
                 )}
               </div>
             </div>
           </Card>
 
           <Card className="p-5">
-            <SectionTitle kicker="Audit trail" title="Recent runs" hint="Click any historical run to inspect its delta table." />
+            <SectionTitle kicker="History" title="Recent scenarios" hint="Select any saved forecast to review its dollar and timeline impact." />
             <div className="mt-3 max-h-72 space-y-1.5 overflow-y-auto">
-              {history.map((h: any) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  onClick={() => inspectHistoricalRun(h)}
-                  className="w-full rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-left text-[12px] hover:border-teal-300"
-                >
-                  <div className="flex items-center gap-2">
-                    <Badge tone={h.status === "done" ? "good" : "bad"}>{h.status}</Badge>
-                    <span className="truncate font-semibold text-[#1E293B]">{h.scenario_name || "Scenario"}</span>
-                    <span className="tnum ml-auto shrink-0 font-mono text-[10.5px] text-[#475569]">v{h.base_graph_version ?? 0} · {h.delta_fields ?? 0}Δ</span>
-                  </div>
-                  <p className="mt-1 flex justify-between font-mono text-[10.5px] text-[#475569]">
-                    <span className="truncate">{(h.changes || []).map((c: any) => `${c.target}=${c.value}`).join(", ")}</span>
-                    <span className="ml-2 shrink-0">{formatDate(h.created_at)}</span>
-                  </p>
-                </button>
-              ))}
-              {history.length === 0 && <p className="text-[12px] text-[#475569]">No simulation runs recorded yet.</p>}
+              {history.map((h: any) => {
+                const hfi = h.financial_impact;
+                const hRev = hfi?.revenue_impact_usd;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    onClick={() => inspectHistoricalRun(h)}
+                    className="w-full rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-left text-[12px] hover:border-teal-300"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Badge tone={h.status === "done" ? "good" : "bad"}>{h.status === "done" ? "Done" : h.status}</Badge>
+                      <span className="truncate font-semibold text-[#1E293B]">{h.scenario_name || "Scenario"}</span>
+                      <span className={`tnum ml-auto shrink-0 font-mono text-[11px] font-semibold ${Number(hRev || 0) < 0 ? "text-red-600" : Number(hRev || 0) > 0 ? "text-[#0F766E]" : "text-[#475569]"}`}>
+                        {hRev != null && hRev !== 0 ? formatMoney(hRev, { signed: true }) : `${h.delta_fields ?? 0} impacts`}
+                      </span>
+                    </div>
+                    <p className="mt-1 flex justify-between text-[11px] text-[#475569]">
+                      <span className="truncate">{formatChangeSummary(h.changes)}</span>
+                      <span className="ml-2 shrink-0">{hfi?.horizon_label || formatDate(h.created_at)}</span>
+                    </p>
+                  </button>
+                );
+              })}
+              {history.length === 0 && <p className="text-[12px] text-[#475569]">No scenario runs recorded yet.</p>}
             </div>
           </Card>
         </div>
@@ -323,19 +343,62 @@ function SimsInner() {
 
           {!busy && out && (
             <>
+              {/* Executive Dollar Impact & Calendar Dates Summary Strip */}
+              {fi && (
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <Card className="p-4">
+                    <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Projected Revenue Impact</p>
+                    <p className={`tnum mt-1.5 font-display text-[22px] font-semibold leading-none ${Number(fi.revenue_impact_usd || 0) < 0 ? "text-red-600" : Number(fi.revenue_impact_usd || 0) > 0 ? "text-[#0F766E]" : "text-[#1E293B]"}`}>
+                      {formatMoney(fi.revenue_impact_usd, { signed: true })}
+                    </p>
+                    <p className="tnum mt-1 text-[11px] text-[#475569]">
+                      {formatMoney(fi.daily_revenue_impact_usd, { signed: true })}/day over {fi.horizon_days} days
+                    </p>
+                  </Card>
+                  <Card className="p-4">
+                    <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Projected Margin Impact</p>
+                    <p className={`tnum mt-1.5 font-display text-[22px] font-semibold leading-none ${Number(fi.margin_impact_usd || 0) < 0 ? "text-red-600" : Number(fi.margin_impact_usd || 0) > 0 ? "text-[#0F766E]" : "text-[#1E293B]"}`}>
+                      {formatMoney(fi.margin_impact_usd, { signed: true })}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[#475569]">
+                      {fi.baseline_margin_pct ? `At ${fi.baseline_margin_pct}% baseline margin` : "Estimated net profit shift"}
+                    </p>
+                  </Card>
+                  <Card className="p-4">
+                    <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">Forecast Window</p>
+                    <p className="tnum mt-1.5 font-display text-[20px] font-semibold leading-none text-[#1E293B]">
+                      {fi.horizon_label || `${comp.horizon_days ?? days} days`}
+                    </p>
+                    <p className="mt-1 text-[11px] text-[#475569]">
+                      {fi.first_impact_label ? `First impact: ${fi.first_impact_label}` : `${comp.horizon_days ?? days}-day projection`}
+                    </p>
+                  </Card>
+                  <Card className="p-4">
+                    <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#475569]">
+                      {fi.stockout_label ? "Projected Stockout Date" : "Peak Impact Date"}
+                    </p>
+                    <p className={`tnum mt-1.5 font-display text-[20px] font-semibold leading-none ${fi.stockout_label ? "text-red-600" : "text-[#1E293B]"}`}>
+                      {fi.stockout_label || fi.peak_impact_label || "No disruption"}
+                    </p>
+                    <p className="mt-1 truncate text-[11px] text-[#475569]" title={fi.basis}>
+                      {fi.stockout_label ? "Inventory depleted to 0" : `${deltas.length} impacted ${deltas.length === 1 ? "metric" : "metrics"}`}
+                    </p>
+                  </Card>
+                </div>
+              )}
+
               <Card className="overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
                   <div className="flex items-center gap-2">
                     <h2 className="font-display text-[15px] font-semibold text-[#1E293B]">{out.scenario?.name || "Scenario Result"}</h2>
-                    <Badge tone={out.run?.status === "failed" ? "bad" : "good"}>{out.run?.status || "done"}</Badge>
+                    <Badge tone={out.run?.status === "failed" ? "bad" : "good"}>{out.run?.status === "failed" ? "Failed" : "Completed"}</Badge>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="tnum font-mono text-[11px] text-[#475569]">
-                      {deltas.length} metrics · base v{out.scenario?.base_graph_version ?? 0} · {comp.horizon_days ?? days}d
-                      {out.run?.duration_ms != null ? ` · ${out.run.duration_ms}ms` : ""}
+                    <span className="tnum text-[11.5px] text-[#475569]">
+                      {fi?.horizon_label || `${comp.horizon_days ?? days}-day forecast`} · {deltas.length} affected {deltas.length === 1 ? "metric" : "metrics"}
                     </span>
                     {can(role, "workflow.write") && (
-                      <Btn variant="ghost" onClick={proposeMitigationWorkflow}>Propose workflow</Btn>
+                      <Btn variant="ghost" onClick={proposeMitigationWorkflow}>Propose mitigation</Btn>
                     )}
                   </div>
                 </div>
@@ -344,14 +407,14 @@ function SimsInner() {
                   <div className="border-b border-slate-200 bg-[#F8F7F4]/60 p-5">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                       <p className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.1em] text-[#0F766E]">
-                        Baseline vs Scenario trajectory
+                        Baseline vs Scenario Forecast ({fi?.horizon_label || `${comp.horizon_days ?? days} days`})
                       </p>
                       <select
                         value={chartMetric}
                         onChange={e => setChartMetric(e.target.value)}
-                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11.5px] text-[#1E293B]"
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[12px] font-medium text-[#1E293B]"
                       >
-                        {deltas.map(([k]) => <option key={k} value={k}>{k}</option>)}
+                        {deltas.map(([k]) => <option key={k} value={k}>{metricLabel(k)}</option>)}
                       </select>
                     </div>
                     <div className="h-56 w-full">
@@ -360,10 +423,13 @@ function SimsInner() {
                           <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                           <XAxis dataKey="day" tick={{ fontSize: 11, fill: "#475569" }} />
                           <YAxis tick={{ fontSize: 11, fill: "#475569" }} />
-                          <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, borderColor: "#CBD5E1" }} />
+                          <Tooltip
+                            formatter={(val: any) => formatMetricValue(chartMetric, val)}
+                            contentStyle={{ fontSize: 12, borderRadius: 8, borderColor: "#CBD5E1" }}
+                          />
                           <Legend wrapperStyle={{ fontSize: 12 }} />
-                          <Line type="monotone" dataKey="baseline" name="Baseline" stroke="#64748B" strokeWidth={2} strokeDasharray="5 5" dot={false} />
-                          <Line type="monotone" dataKey="scenario" name="Scenario" stroke="#0D9488" strokeWidth={2.5} dot={{ r: 2.5 }} />
+                          <Line type="monotone" dataKey="baseline" name="Current Baseline" stroke="#64748B" strokeWidth={2} strokeDasharray="5 5" dot={false} />
+                          <Line type="monotone" dataKey="scenario" name="Simulated Scenario" stroke="#0D9488" strokeWidth={2.5} dot={{ r: 2.5 }} />
                         </LineChart>
                       </ResponsiveContainer>
                     </div>
@@ -371,29 +437,29 @@ function SimsInner() {
                 )}
 
                 {deltas.length === 0 ? (
-                  <p className="px-5 py-6 text-[13px] text-[#475569]">No downstream metrics changed under these parameters.</p>
+                  <p className="px-5 py-6 text-[13px] text-[#475569]">No downstream metrics changed under these assumptions.</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-[12.5px]">
                       <thead className="border-b border-slate-200 bg-[#F8F7F4] font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#475569]">
                         <tr>
-                          <th className="px-5 py-2.5">Metric</th>
-                          <th className="px-3 py-2.5 text-right">Baseline</th>
-                          <th className="px-3 py-2.5 text-right">Scenario</th>
-                          <th className="px-3 py-2.5 text-right">Δ Abs</th>
-                          <th className="px-5 py-2.5 text-right">Δ %</th>
+                          <th className="px-5 py-2.5">Business Metric</th>
+                          <th className="px-3 py-2.5 text-right">Current Baseline</th>
+                          <th className="px-3 py-2.5 text-right">Projected</th>
+                          <th className="px-3 py-2.5 text-right">Net Change</th>
+                          <th className="px-5 py-2.5 text-right">% Shift</th>
                         </tr>
                       </thead>
-                      <tbody className="tnum divide-y divide-slate-100 font-mono text-[12px]">
+                      <tbody className="tnum divide-y divide-slate-100 text-[12.5px]">
                         {deltas.map(([k, v]: any) => {
                           const pct = Number(v.percentage_change ?? 0);
                           return (
                             <tr key={k} className="hover:bg-[#F8F7F4]">
-                              <td className="px-5 py-2.5 font-semibold text-[#0F766E]">{k}</td>
-                              <td className="px-3 py-2.5 text-right text-[#475569]">{formatNum(v.before)}</td>
-                              <td className="px-3 py-2.5 text-right font-semibold text-[#1E293B]">{formatNum(v.after)}</td>
-                              <td className={`px-3 py-2.5 text-right ${(v.absolute_change ?? 0) < 0 ? "text-red-600" : "text-[#0F766E]"}`}>
-                                {(v.absolute_change ?? 0) > 0 ? "+" : ""}{formatNum(v.absolute_change)}
+                              <td className="px-5 py-2.5 font-semibold text-[#1E293B]">{metricLabel(k)}</td>
+                              <td className="px-3 py-2.5 text-right font-mono text-[12px] text-[#475569]">{formatMetricValue(k, v.before)}</td>
+                              <td className="px-3 py-2.5 text-right font-mono text-[12px] font-semibold text-[#1E293B]">{formatMetricValue(k, v.after)}</td>
+                              <td className={`px-3 py-2.5 text-right font-mono text-[12px] ${(v.absolute_change ?? 0) < 0 ? "text-red-600" : "text-[#0F766E]"}`}>
+                                {formatMetricValue(k, v.absolute_change, true)}
                               </td>
                               <td className="px-5 py-2.5 text-right">
                                 <Badge tone={pct < 0 ? "bad" : pct > 0 ? "good" : "neutral"}>
@@ -411,14 +477,19 @@ function SimsInner() {
 
               {comp.time_to_impact_days && Object.keys(comp.time_to_impact_days).length > 0 && (
                 <Card className="p-5">
-                  <SectionTitle kicker="Propagation timing" title="Time to impact" hint="First day each metric diverged from baseline and maximum deviation." />
+                  <SectionTitle kicker="Impact timeline" title="When each area is hit" hint="First calendar date each operational metric diverges from baseline and peak shift." />
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                    {Object.entries(comp.time_to_impact_days).slice(0, 10).map(([k, day]: any) => (
-                      <div key={k} className="flex items-center justify-between rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 font-mono text-[11.5px]">
-                        <span className="truncate font-semibold text-[#0F766E]">{k}</span>
-                        <span className="ml-2 shrink-0 text-[#475569]">Day {day} · max {formatNum((comp.maximum_impact || {})[k])}</span>
-                      </div>
-                    ))}
+                    {Object.entries(comp.time_to_impact_days).slice(0, 10).map(([k, day]: any) => {
+                      const dtLabel = comp.impact_dates?.[k]?.date_label || addCalendarDaysLabel(fi?.start_date, Number(day || 0));
+                      return (
+                        <div key={k} className="flex items-center justify-between rounded-md border border-slate-200 bg-[#F8F7F4] px-3 py-2 text-[12px]">
+                          <span className="truncate font-semibold text-[#1E293B]">{metricLabel(k)}</span>
+                          <span className="tnum ml-2 shrink-0 font-mono text-[11.5px] text-[#0F766E]">
+                            {dtLabel} · peak {formatMetricValue(k, (comp.maximum_impact || {})[k])}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </Card>
               )}

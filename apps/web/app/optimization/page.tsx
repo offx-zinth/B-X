@@ -3,6 +3,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { apiFetch, emitShellRefresh, formatNum } from "../../lib/api";
+import { cleanExecutiveText, formatChangeSummary, metricLabel } from "../../lib/executive";
 import { useAuth } from "../../lib/auth";
 import { can } from "../../lib/permissions";
 import {
@@ -74,7 +75,7 @@ export default function Optimization() {
 
   const options: any[] = out?.options || [];
   const chartData = options.map(o => ({
-    name: String(o.changes?.[0]?.target || o.name || "Option").replace(".", " · "),
+    name: o.changes?.[0]?.target ? metricLabel(o.changes[0].target) : cleanExecutiveText(o.name || "Option"),
     score: Number(o.score || 0),
     costPct: Number(o.cost_increase_pct || 0),
   }));
@@ -149,18 +150,18 @@ export default function Optimization() {
                       <Badge tone={o.risk === "HIGH" ? "bad" : o.risk === "MEDIUM" ? "warn" : "neutral"}>Risk: {o.risk}</Badge>
                     </div>
                     <span className="tnum font-mono text-[12px] font-semibold text-[#0F766E]">
-                      Score {formatNum(o.score)} · {Math.round((o.confidence || 0) * 100)}% conf
+                      Score {formatNum(o.score)} · {Math.round((o.confidence || 0) * 100)}% confidence
                     </span>
                   </div>
 
-                  <p className="mt-2 text-[13px] text-[#475569]">{o.reasoning}</p>
+                  <p className="mt-2 text-[13px] text-[#475569]">{cleanExecutiveText(o.reasoning)}</p>
 
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
-                    <div className="tnum flex flex-wrap gap-3 font-mono text-[11.5px]">
-                      <span className="font-semibold text-[#0F766E]">{o.expected_benefit}</span>
-                      <span className="text-amber-700">{o.expected_cost}</span>
+                    <div className="tnum flex flex-wrap gap-3 text-[12px]">
+                      <span className="font-semibold text-[#0F766E]">{cleanExecutiveText(o.expected_benefit)}</span>
+                      <span className="text-amber-700">{cleanExecutiveText(o.expected_cost)}</span>
                       <span className="text-[#475569]">
-                        {(o.changes || []).map((c: any) => `${c.target} → ${formatNum(c.value)}`).join(", ")}
+                        {formatChangeSummary(o.changes)}
                       </span>
                     </div>
                     <div className="flex items-center gap-2">

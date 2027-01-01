@@ -214,10 +214,112 @@ CREATE TABLE IF NOT EXISTS xray_store (
 );
 CREATE INDEX IF NOT EXISTS idx_xray_tenant ON xray_store (collection, tenant_id);
 
--- Transitional index while xray_store is still the compat backend:
--- indexed login lookup instead of full scan("users").
+-- Transitional indexes while xray_store is the compat backend:
 CREATE INDEX IF NOT EXISTS idx_xray_users_email ON xray_store ((lower(data->>'email')))
   WHERE collection = 'users';
+CREATE INDEX IF NOT EXISTS idx_xray_api_keys_hash ON xray_store ((data->>'key_hash'))
+  WHERE collection = 'api_keys';
+CREATE INDEX IF NOT EXISTS idx_xray_graph_versions_ver ON xray_store (tenant_id, ((data->>'version')::int))
+  WHERE collection = 'graph_versions';
+
+-- ---------- Normalized Operational & SaaS Platform Tables ----------
+CREATE TABLE IF NOT EXISTS integrations (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  provider_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  config JSONB NOT NULL DEFAULT '{}',
+  sync_mode TEXT DEFAULT 'manual',
+  enabled BOOLEAN DEFAULT TRUE,
+  health TEXT DEFAULT 'configured',
+  next_sync_at TIMESTAMPTZ,
+  last_sync_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_integrations_tenant ON integrations(tenant_id);
+
+CREATE TABLE IF NOT EXISTS integration_runs (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  integration_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  trigger TEXT,
+  rows_synced INT DEFAULT 0,
+  started_at TIMESTAMPTZ DEFAULT now(),
+  finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_int_runs_tenant ON integration_runs(tenant_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS workflows (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  workflow_type TEXT DEFAULT 'custom',
+  status TEXT NOT NULL DEFAULT 'draft',
+  payload JSONB NOT NULL DEFAULT '{}',
+  requested_by TEXT,
+  execution_result JSONB,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_workflows_tenant ON workflows(tenant_id, status);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  priority TEXT DEFAULT 'medium',
+  assignee TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id, status);
+
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  user_id TEXT,
+  title TEXT,
+  messages JSONB NOT NULL DEFAULT '[]',
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_tenant ON conversations(tenant_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS metric_observations (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  recorded_at TIMESTAMPTZ DEFAULT now(),
+  source TEXT,
+  kpis JSONB NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_metric_obs_tenant ON metric_observations(tenant_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL DEFAULT 'Analyst',
+  revoked BOOLEAN DEFAULT FALSE,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL UNIQUE,
+  plan_key TEXT NOT NULL DEFAULT 'starter',
+  status TEXT NOT NULL DEFAULT 'active',
+  ai_calls_month INT DEFAULT 0,
+  usage_month TEXT,
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  exp DOUBLE PRECISION NOT NULL,
+  revoked_at TIMESTAMPTZ DEFAULT now()
+);
 
 -- ---------- Semantic index (pgvector) ----------
 -- Best effort: managed databases without the extension skip this block; the
@@ -255,19 +357,9 @@ BEGIN
 END $$;
 
 GRANT CONNECT ON DATABASE xray TO xray_app;
-GRANT USAGE, CREATE ON SCHEMA public TO xray_app;
--- The app role must own the tables so it can manage them (and so RLS
--- FORCE applies to the connecting role rather than a superuser).
-DO $$
-DECLARE t TEXT;
-BEGIN
-  FOREACH t IN ARRAY ARRAY['tenants','users','data_sources','nodes','edges','node_states',
-                           'formulas','graph_versions','scenarios','simulation_runs',
-                           'audit_log','reports','ingest_jobs','outbox_events','xray_store']
-  LOOP
-    EXECUTE format('ALTER TABLE %I OWNER TO xray_app', t);
-  END LOOP;
-END $$;
+GRANT USAGE ON SCHEMA public TO xray_app;
+-- Security invariant: tables remain owned by the bootstrap admin role (`xray`), NOT `xray_app`,
+-- so the runtime app role (`xray_app` with NOBYPASSRLS) can NEVER disable or alter RLS policies!
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO xray_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO xray_app;
@@ -281,7 +373,10 @@ DECLARE t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY['nodes','edges','formulas','data_sources','graph_versions',
                            'scenarios','simulation_runs','audit_log','reports',
-                           'node_states','users','ingest_jobs','outbox_events','xray_store']
+                           'node_states','users','ingest_jobs','outbox_events','xray_store',
+                           'integrations','integration_runs','workflows','tasks',
+                           'conversations','metric_observations','api_keys',
+                           'subscriptions','revoked_tokens']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);

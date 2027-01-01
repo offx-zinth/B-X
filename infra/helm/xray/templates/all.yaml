@@ -14,6 +14,8 @@ spec:
           image: {{ .Values.image.api }}
           ports: [{ containerPort: 8000 }]
           env:
+            - { name: ENV, value: {{ .Values.env.appEnv | quote }} }
+            - { name: COOKIE_SECURE, value: {{ .Values.env.cookieSecure | quote }} }
             - { name: DATABASE_URL, value: {{ .Values.env.databaseUrl | quote }} }
             - { name: REDIS_URL, value: {{ .Values.env.redisUrl | quote }} }
             - { name: XRAY_READ_MODE, value: {{ .Values.env.readMode | quote }} }
@@ -21,9 +23,13 @@ spec:
             - { name: ALLOWED_ORIGINS, value: {{ .Values.env.allowedOrigins | quote }} }
             - name: JWT_SECRET
               valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-secrets, key: jwt-secret } }
+            - name: SECRET_ENCRYPTION_KEY
+              valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-secrets, key: secret-encryption-key } }
+            - name: METRICS_TOKEN
+              valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-secrets, key: metrics-token, optional: true } }
           resources: {{ .Values.resources.api | toJson | nindent 12 }}
           livenessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 15, periodSeconds: 30 }
-          readinessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          readinessProbe: { httpGet: { path: /ready, port: 8000 }, initialDelaySeconds: 5, periodSeconds: 10 }
 ---
 apiVersion: v1
 kind: Service
@@ -50,11 +56,14 @@ spec:
                     "-Q", "ingest.parse,ingest.compile,sim.compute",
                     "-c", "4", "--loglevel=INFO"]
           env:
+            - { name: ENV, value: {{ .Values.env.appEnv | quote }} }
             - { name: DATABASE_URL, value: {{ .Values.env.databaseUrl | quote }} }
             - { name: REDIS_URL, value: {{ .Values.env.redisUrl | quote }} }
             - { name: XRAY_READ_MODE, value: {{ .Values.env.readMode | quote }} }
             - name: JWT_SECRET
               valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-secrets, key: jwt-secret } }
+            - name: SECRET_ENCRYPTION_KEY
+              valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-secrets, key: secret-encryption-key } }
           resources: {{ .Values.resources.worker | toJson | nindent 12 }}
 ---
 apiVersion: apps/v1
@@ -73,8 +82,9 @@ spec:
           image: {{ .Values.image.web }}
           ports: [{ containerPort: 3000 }]
           env:
-            - { name: NEXT_PUBLIC_API_URL, value: {{ printf "http://%s-api:8000" .Release.Name | quote }} }
-          livenessProbe: { httpGet: { path: /, port: 3000 }, initialDelaySeconds: 15, periodSeconds: 30 }
+            - { name: NEXT_PUBLIC_API_URL, value: {{ .Values.env.publicApiUrl | quote }} }
+          livenessProbe: { httpGet: { path: /login, port: 3000 }, initialDelaySeconds: 15, periodSeconds: 30 }
+          readinessProbe: { httpGet: { path: /login, port: 3000 }, initialDelaySeconds: 5, periodSeconds: 10 }
 ---
 apiVersion: v1
 kind: Service
@@ -88,9 +98,16 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ .Release.Name }}-web
-  annotations: { nginx.ingress.kubernetes.io/proxy-body-size: 100m }
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 100m
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
 spec:
   ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host }}
+        - {{ .Values.ingress.apiHost }}
+      secretName: {{ .Values.ingress.tlsSecretName }}
   rules:
     - host: {{ .Values.ingress.host }}
       http:
@@ -98,4 +115,10 @@ spec:
           - path: /
             pathType: Prefix
             backend: { service: { name: {{ .Release.Name }}-web, port: { number: 3000 } } }
+    - host: {{ .Values.ingress.apiHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: {{ .Release.Name }}-api, port: { number: 8000 } } }
 {{- end }}
