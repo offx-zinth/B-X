@@ -1,0 +1,16 @@
+name: Keep Render API Warm
+
+on:
+  schedule:
+    # Ping every 10 minutes (Render Free sleeps after 15 minutes of inactivity)
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping B-X Nexus API /health
+        run: |
+          curl -fsS --max-time 45 https://bx-nexus-api.onrender.com/health
+          echo ""
